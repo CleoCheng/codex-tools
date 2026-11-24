@@ -1,6 +1,8 @@
 ## 更新日志 / Changelog
 
-### Unreleased
+### Released
+
+- v3.2.2
 
 #### English
 

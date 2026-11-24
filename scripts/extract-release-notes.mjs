@@ -124,6 +124,9 @@ function extractVersionEntry(changelogLines, version) {
     }
 
     if (collecting) {
+      if (SECTION_HEADING_PATTERN.test(line)) {
+        break;
+      }
       entry.push(line);
     }
   }

@@ -55,12 +55,15 @@ jobs:
       matrix:
         include:
           - runner: "macos-latest"
-            args: "--target aarch64-apple-darwin --no-sign"
+            targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            args: "--target aarch64-apple-darwin --bundles dmg --no-sign"
             bundle_nickname: "macOS Apple Silicon"
-          - runner: "macos-15-intel"
-            args: "--target x86_64-apple-darwin --no-sign"
+          - runner: "macos-latest"
+            targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            args: "--target x86_64-apple-darwin --bundles dmg --no-sign"
             bundle_nickname: "macOS Intel"
           - runner: "windows-latest"
+            targets: "x86_64-pc-windows-msvc"
             args: "--bundles nsis --no-sign"
             bundle_nickname: "Windows"
     runs-on: ${{ matrix.runner }}
@@ -77,6 +80,8 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
