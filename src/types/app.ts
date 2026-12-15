@@ -522,6 +522,7 @@ export type AppSettings = {
   autoAccountWarmupAccountIds: string[];
   codexAnalyticsWeeklyBudgetUsd: number | null;
   remoteServers: RemoteServerConfig[];
+  fingerprintProbeModels: string[];
   accountFingerprints: Record<string, AccountFingerprintSummary>;
   locale: AppLocale;
   skippedUpdateVersion: string | null;
@@ -558,12 +559,19 @@ export type AccountFingerprintSummary = {
   ttftMs: number | null;
   checkedAt: number;
   error: string | null;
+  probes?: ModelFingerprintProbe[];
   sol?: ModelFingerprintProbe | null;
   astra?: ModelFingerprintProbe | null;
   autoDisabledByFingerprint?: boolean;
   autoDisabledAt?: number | null;
   recoveryAttempts?: number;
   nextRecoveryAt?: number | null;
+};
+
+export type FingerprintProbeModelOption = {
+  id: string;
+  displayName: string;
+  inDetectorBank: boolean;
 };
 
 export type ProbeAccountFingerprintsResult = {

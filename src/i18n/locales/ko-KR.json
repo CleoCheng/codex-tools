@@ -539,6 +539,9 @@
       "startTime": "매일 시작",
       "endTime": "매일 종료"
     },
+    "fingerprint": {
+      "modelsLabel": "검사 모델"
+    },
     "launchCodexAfterSwitch": {
       "label": "전환 후 Codex 실행",
       "description": "기본값은 켜짐. 끄면 계정만 전환하고 Codex는 실행하지 않습니다.",

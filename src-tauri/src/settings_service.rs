@@ -3,6 +3,7 @@ use tauri_plugin_autostart::ManagerExt as _;
 
 use crate::cli;
 use crate::models::normalize_api_proxy_sequential_five_hour_limit_percent;
+use crate::models::normalize_fingerprint_probe_models;
 use crate::models::AccountSourceKind;
 use crate::models::AppSettings;
 use crate::models::AppSettingsPatch;
@@ -32,8 +33,13 @@ pub(crate) async fn get_app_settings_internal(
         store.settings.auto_account_warmup_account_ids.clone(),
         &store.accounts,
     );
-    if warmup_ids != store.settings.auto_account_warmup_account_ids {
+    let probe_models =
+        normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models.clone());
+    if warmup_ids != store.settings.auto_account_warmup_account_ids
+        || probe_models != store.settings.fingerprint_probe_models
+    {
         store.settings.auto_account_warmup_account_ids = warmup_ids;
+        store.settings.fingerprint_probe_models = probe_models;
         save_store(app, &store)?;
     }
     Ok(store.settings)
@@ -198,6 +204,9 @@ pub(crate) async fn update_app_settings_internal(
         }
         if let Some(value) = patch.skipped_update_version {
             store.settings.skipped_update_version = value;
+        }
+        if let Some(value) = patch.fingerprint_probe_models {
+            store.settings.fingerprint_probe_models = normalize_fingerprint_probe_models(value);
         }
         if let Some(value) = patch.account_fingerprints {
             store.settings.account_fingerprints = value;

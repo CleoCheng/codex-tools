@@ -539,6 +539,9 @@
       "startTime": "每日开始",
       "endTime": "每日结束"
     },
+    "fingerprint": {
+      "modelsLabel": "检测模型"
+    },
     "launchCodexAfterSwitch": {
       "label": "切换后启动 Codex",
       "description": "默认开启。关闭时仅切换账号，不自动拉起 Codex。",

@@ -1,11 +1,12 @@
 import { useI18n } from "../../i18n/I18nProvider";
-import { getUiCopy } from "../accounts/accountCopy";
+import { getUiCopy, shortModelTag } from "../accounts/accountCopy";
 
 type AddAccountSectionProps = {
   onOpenAddDialog: () => void;
   onSmartSwitch: () => void;
   onLaunchCodexApp: () => void;
   onProbeAllFingerprints?: () => void;
+  fingerprintProbeModels?: string[];
   probingAllFingerprints?: boolean;
   smartSwitching: boolean;
   launchingCodexApp: boolean;
@@ -77,12 +78,17 @@ export function ClassicAccountActions({
   onSmartSwitch,
   onLaunchCodexApp,
   onProbeAllFingerprints,
+  fingerprintProbeModels,
   probingAllFingerprints = false,
   smartSwitching,
   launchingCodexApp,
 }: AddAccountSectionProps) {
   const { copy, locale } = useI18n();
   const text = getUiCopy(locale);
+  const probeTitle =
+    fingerprintProbeModels && fingerprintProbeModels.length > 0
+      ? `${text.fingerprintAction}: ${fingerprintProbeModels.map((m) => shortModelTag(m) || m).join(" / ")}`
+      : text.fingerprintAction;
 
   return (
     <section className="importBar">
@@ -91,8 +97,8 @@ export function ClassicAccountActions({
           className="ghost probeFingerprintsButton"
           onClick={onProbeAllFingerprints}
           disabled={probingAllFingerprints || smartSwitching}
-          title={text.fingerprintAction}
-          aria-label={text.fingerprintAction}
+          title={probeTitle}
+          aria-label={probeTitle}
         >
           <ShieldIcon />
           {probingAllFingerprints

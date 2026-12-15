@@ -1438,6 +1438,59 @@
   accent-color: var(--brand);
 }
 
+.fingerprintModelPicker {
+  width: min(100%, 540px);
+  display: grid;
+  gap: 8px;
+  justify-items: end;
+}
+
+.fingerprintModelPicker.isCompact {
+  width: 100%;
+  justify-items: start;
+  padding-top: 4px;
+}
+
+.fingerprintModelPicker.isCompact .fingerprintModelChoices {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.fingerprintModelBankTag {
+  font-size: 0.64rem;
+  opacity: 0.72;
+}
+
+.fingerprintModelCustomRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.fingerprintModelPicker.isCompact .fingerprintModelCustomRow {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.fingerprintModelInput {
+  min-width: 168px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink);
+  font: 500 0.74rem/1.2 var(--font-ui);
+}
+
+.fingerprintModelActionButton {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 0.72rem;
+}
+
 .settingRowWindowsTaskbar {
   align-items: start;
   min-height: 96px;

@@ -4,6 +4,7 @@ import { GeneralSettings } from "../settings/GeneralSettings";
 import { QuotaSettings } from "../settings/QuotaSettings";
 import { SwitchingSettings } from "../settings/SwitchingSettings";
 import { WarmupSettings } from "../settings/WarmupSettings";
+import { FingerprintSettings } from "../settings/FingerprintSettings";
 import { AboutSettings } from "../settings/AboutSettings";
 import { getPageLayoutCopy } from "../../i18n/pageLayoutCopy";
 
@@ -21,6 +22,10 @@ export function ClassicSettings({
       content: <SwitchingSettings workspace={workspace} />,
     },
     { label: `Codex · ${text.warmup}`, content: <WarmupSettings workspace={workspace} /> },
+    {
+      label: `Codex · ${text.fingerprint}`,
+      content: <FingerprintSettings workspace={workspace} />,
+    },
     { label: text.about, content: <AboutSettings workspace={workspace} /> },
   ];
   return (

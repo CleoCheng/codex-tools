@@ -539,6 +539,9 @@
       "startTime": "開始時刻",
       "endTime": "終了時刻"
     },
+    "fingerprint": {
+      "modelsLabel": "検出モデル"
+    },
     "launchCodexAfterSwitch": {
       "label": "切替後に Codex を起動",
       "description": "既定で有効。無効時はアカウント切替のみ行います。",

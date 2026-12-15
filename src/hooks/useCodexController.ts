@@ -36,6 +36,7 @@ import type {
   CreateApiProxyKeyInput,
   CreateApiAccountInput,
   DeleteCodexSessionResult,
+  FingerprintProbeModelOption,
   ImportAccountsResult,
   InstalledEditorApp,
   Notice,
@@ -66,6 +67,10 @@ import {
 import { buildUsageRefreshNotice } from "../utils/usageRefreshNotice";
 import { persistLocaleWhenReady } from "../utils/localePersistence";
 import { createDeferredInitialization } from "../utils/deferredInitialization";
+import {
+  DEFAULT_FINGERPRINT_PROBE_MODELS,
+  FALLBACK_FINGERPRINT_PROBE_MODEL_OPTIONS,
+} from "../components/accounts/accountCopy";
 
 const COST_ANALYTICS_STALE_MS = 30 * 60 * 1000;
 const UPDATE_CHECK_MS = 60 * 60 * 1000;
@@ -122,6 +127,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoAccountWarmupAccountIds: [],
   codexAnalyticsWeeklyBudgetUsd: null,
   remoteServers: [],
+  fingerprintProbeModels: [...DEFAULT_FINGERPRINT_PROBE_MODELS],
   accountFingerprints: {},
   locale: DEFAULT_LOCALE,
   skippedUpdateVersion: null,
@@ -355,6 +361,10 @@ export function useCodexController(
   const [warmingAccountId, setWarmingAccountId] = useState<string | null>(null);
   const [probingAccountKeys, setProbingAccountKeys] = useState<string[]>([]);
   const [probingAllFingerprints, setProbingAllFingerprints] = useState(false);
+  const [fingerprintProbeModelOptions, setFingerprintProbeModelOptions] =
+    useState<FingerprintProbeModelOption[]>(() => [
+      ...FALLBACK_FINGERPRINT_PROBE_MODEL_OPTIONS,
+    ]);
   const [renamingAccountId, setRenamingAccountId] = useState<string | null>(
     null,
   );
@@ -611,6 +621,19 @@ export function useCodexController(
       setInstalledEditorApps(data);
     } catch {
       setInstalledEditorApps([]);
+    }
+  }, []);
+
+  const loadFingerprintProbeModelOptions = useCallback(async () => {
+    try {
+      const data = await projectCommands.current.invoke<
+        FingerprintProbeModelOption[]
+      >("list_fingerprint_probe_model_options");
+      if (Array.isArray(data) && data.length > 0) {
+        setFingerprintProbeModelOptions(data);
+      }
+    } catch {
+      // Keep fallback options in preview or older backends.
     }
   }, []);
 
@@ -1489,12 +1512,21 @@ export function useCodexController(
 
     void loadInstalledEditorApps();
     void loadOpencodeDesktopAppInstalled();
+    void loadFingerprintProbeModelOptions();
   }, [
     activeTab,
+    loadFingerprintProbeModelOptions,
     loadInstalledEditorApps,
     loadOpencodeDesktopAppInstalled,
     mainWindowVisible,
   ]);
+
+  useEffect(() => {
+    if (!mainWindowVisible || activeTab !== "accounts") {
+      return;
+    }
+    void loadFingerprintProbeModelOptions();
+  }, [activeTab, loadFingerprintProbeModelOptions, mainWindowVisible]);
 
   useEffect(() => {
     if (!mainWindowVisible || activeTab !== "analytics") {
@@ -3172,6 +3204,7 @@ export function useCodexController(
           "probe_account_fingerprints",
           {
             accountIds: isBatchAll ? null : targetList.map((a) => a.id),
+            models: null,
             model: null,
           },
         );
@@ -3713,6 +3746,7 @@ export function useCodexController(
     onToggleAccountApiProxy,
     probingAccountKeys,
     probingAllFingerprints,
+    fingerprintProbeModelOptions,
     onProbeAccountFingerprints,
     onDelete,
     onWarmupAccount,

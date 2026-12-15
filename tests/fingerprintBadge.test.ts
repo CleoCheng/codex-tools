@@ -55,11 +55,14 @@ function makeSummary(
 }
 
 test("shortModelTag collapses GPT model prefixes cleanly", () => {
+  assert.equal(shortModelTag("gpt-6.3-astra"), "6.3astra");
   assert.equal(shortModelTag("gpt-6.2-sol"), "6.2sol");
   assert.equal(shortModelTag("gpt-6.2-astra"), "6.2astra");
   assert.equal(shortModelTag("gpt-5.6-luna"), "5.6luna");
   assert.equal(shortModelTag("gpt-6-astra/6.1-sol"), "6.1sol");
   assert.equal(shortModelTag("6.2sol/6.2astra"), "6.2sol / 6.2astra");
+  assert.equal(shortModelTag("6.3astra/6.2sol"), "6.3astra / 6.2sol");
+  assert.equal(shortModelTag("gpt-6.3-astra/gpt-6.2-sol"), "6.3astra / 6.2sol");
 });
 
 test("resolveFingerprintBadgeView combines identical degraded targets into one compact label", () => {
@@ -282,4 +285,96 @@ test("formatFingerprintTooltip includes next recovery time only for auto-disable
   });
   const manualTooltip = formatFingerprintTooltip(manual, text);
   assert.doesNotMatch(manualTooltip, /下次恢复探针:/);
+});
+
+test("resolveFingerprintBadgeView handles configurable single and multi-model probes arrays", () => {
+  const text = getUiCopy("zh-CN");
+  const expectedTime = `测于 ${formatShortDateTime(1795200000)}`;
+
+  const singleNormal = makeSummary({
+    degraded: false,
+    targetModel: "gpt-6.3-astra",
+    detectedModel: "gpt-6.3-astra",
+    detectedModelId: "gpt-6.3-astra",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        degraded: false,
+        detectedModel: "gpt-6.3-astra",
+        detectedModelId: "gpt-6.3-astra",
+      }),
+    ],
+  });
+  assert.deepEqual(resolveFingerprintBadgeView(singleNormal, text), {
+    kind: "single",
+    tone: "isNormal",
+    text: "6.3astra 未降智",
+    checkedAtText: expectedTime,
+    buttonTone: "isNormal",
+  });
+
+  const multiCombined = makeSummary({
+    degraded: true,
+    targetModel: "6.3astra/6.2sol/6.2astra",
+    detectedModel: "gpt-5.6-luna",
+    detectedModelId: "gpt-5.6-luna",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        degraded: true,
+        detectedModel: "gpt-5.6-luna",
+        detectedModelId: "gpt-5.6-luna",
+      }),
+      makeProbe({
+        targetModel: "gpt-6.2-sol",
+        degraded: true,
+        detectedModel: "gpt-5.6-luna",
+        detectedModelId: "gpt-5.6-luna",
+      }),
+      makeProbe({
+        targetModel: "gpt-6.2-astra",
+        degraded: true,
+        detectedModel: "gpt-5.6-luna",
+        detectedModelId: "gpt-5.6-luna",
+      }),
+    ],
+  });
+  assert.deepEqual(resolveFingerprintBadgeView(multiCombined, text), {
+    kind: "combined",
+    tone: "isDegraded",
+    text: "6.3astra、6.2sol、6.2astra->5.6luna",
+    checkedAtText: expectedTime,
+    buttonTone: "isDegraded",
+  });
+
+  const multiNormal = makeSummary({
+    degraded: false,
+    targetModel: "6.3astra/6.2sol",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        degraded: false,
+        detectedModel: "gpt-6.3-astra",
+        detectedModelId: "gpt-6.3-astra",
+      }),
+      makeProbe({
+        targetModel: "gpt-6.2-sol",
+        degraded: false,
+        detectedModel: "gpt-6.2-sol",
+        detectedModelId: "gpt-6.2-sol",
+      }),
+    ],
+  });
+  assert.deepEqual(resolveFingerprintBadgeView(multiNormal, text), {
+    kind: "twoLine",
+    buttonTone: "isNormal",
+    checkedAtText: expectedTime,
+    lines: [
+      { probeLabel: "6.3astra", text: "6.3astra 未降智", tone: "isNormal" },
+      { probeLabel: "6.2sol", text: "6.2sol 未降智", tone: "isNormal" },
+    ],
+  });
+  const tooltip = formatFingerprintTooltip(multiNormal, text);
+  assert.match(tooltip, /6\.3astra \(xhigh\): 未降智 -> 6\.3astra/);
+  assert.match(tooltip, /6\.2sol \(xhigh\): 未降智 -> 6\.2sol/);
 });

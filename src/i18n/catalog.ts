@@ -561,6 +561,9 @@ export type MessageCatalog = {
       startTime: string;
       endTime: string;
     };
+    fingerprint: {
+      modelsLabel: string;
+    };
     launchCodexAfterSwitch: {
       label: string;
       description: string;

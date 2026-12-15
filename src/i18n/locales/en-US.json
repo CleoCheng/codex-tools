@@ -539,6 +539,9 @@
       "startTime": "Daily start",
       "endTime": "Daily end"
     },
+    "fingerprint": {
+      "modelsLabel": "Probe models"
+    },
     "launchCodexAfterSwitch": {
       "label": "Launch Codex after switch",
       "description": "Enabled by default. When disabled, only switch account without launching Codex.",

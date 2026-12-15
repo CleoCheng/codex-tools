@@ -38,6 +38,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoAccountWarmupAccountIds: [],
   codexAnalyticsWeeklyBudgetUsd: null,
   remoteServers: [],
+  fingerprintProbeModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
   accountFingerprints: {},
   locale: "zh-CN",
   skippedUpdateVersion: null,

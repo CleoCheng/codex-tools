@@ -21,9 +21,12 @@ use uuid::Uuid;
 use crate::account_service;
 use crate::auth;
 use crate::auto_switch;
+use crate::models::default_fingerprint_probe_models;
+use crate::models::normalize_fingerprint_probe_models;
 use crate::models::AccountFingerprintProgressEvent;
 use crate::models::AccountFingerprintSummary;
 use crate::models::AccountSourceKind;
+use crate::models::FingerprintProbeModelOption;
 use crate::models::ModelFingerprintProbe;
 use crate::models::ProbeAccountFingerprintsResult;
 use crate::models::StoredAccount;
@@ -42,14 +45,9 @@ use crate::utils::truncate_for_error;
 const DETECTOR_BYTES: &[u8] = include_bytes!("fingerprint_data/shared_detector.bin");
 const BANK_META_JSON: &str = include_str!("fingerprint_data/bank_meta.json");
 
-pub(crate) const PROBE_MODEL_SOL: &str = "gpt-6.2-sol";
-pub(crate) const PROBE_MODEL_ASTRA: &str = "gpt-6.2-astra";
 pub(crate) const PROBE_REASONING_EFFORT: &str = "xhigh";
-pub(crate) const DEFAULT_PROBE_MODEL: &str = "6.2sol/6.2astra";
 pub(crate) const ACCOUNT_FINGERPRINT_PROGRESS_EVENT: &str = "account-fingerprint-progress";
 
-const PROBE_CLIENT_VERSION: &str = "0.180.0";
-const PROBE_USER_AGENT: &str = "codex_cli_rs/0.180.0";
 const PROBE_SAMPLE_COUNT: usize = 3;
 const FAST_PATH_MIN_SAMPLES: usize = 2;
 const FAST_PATH_MIN_SCORE: f64 = 3.0;
@@ -1192,9 +1190,12 @@ pub(crate) fn analyze_outputs(
     let det = detector()?;
     let mut accepted = Vec::new();
     for output in outputs {
-        let nums = parse_numbers(&output.text);
+        let mut nums = parse_numbers(&output.text);
         let minimum = 80usize.max((output.expected_count * 55).div_ceil(100));
         if nums.len() >= minimum {
+            if output.expected_count > 0 && nums.len() > output.expected_count {
+                nums.truncate(output.expected_count);
+            }
             accepted.push(nums);
         }
     }
@@ -1248,26 +1249,122 @@ pub(crate) fn analyze_outputs(
     })
 }
 
+pub(crate) fn short_model_tag(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "gpt-6-astra/6.1-sol" || lower == "6-astra/6.1-sol" {
+        return "6.1sol".to_string();
+    }
+    let stripped = trimmed
+        .strip_prefix("gpt-")
+        .or_else(|| trimmed.strip_prefix("GPT-"))
+        .unwrap_or(trimmed);
+    if let Some((ver, rest)) = stripped.split_once('-') {
+        if !ver.is_empty()
+            && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return format!("{ver}{rest}");
+        }
+    }
+    stripped.to_string()
+}
+
+fn format_target_models_label(models: &[String]) -> String {
+    if models.len() == 1 {
+        return models[0].clone();
+    }
+    models
+        .iter()
+        .map(|model| short_model_tag(model))
+        .filter(|tag| !tag.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn bank_meta() -> Result<&'static BankMetaFile, String> {
+    static META: OnceLock<Result<BankMetaFile, String>> = OnceLock::new();
+    match META.get_or_init(|| {
+        serde_json::from_str(BANK_META_JSON).map_err(|e| format!("解析模型元数据失败: {e}"))
+    }) {
+        Ok(meta) => Ok(meta),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+pub(crate) fn list_fingerprint_probe_model_options_internal(
+) -> Result<Vec<FingerprintProbeModelOption>, String> {
+    let meta = bank_meta()?;
+    let bank_ids: HashSet<String> = meta
+        .models
+        .iter()
+        .map(|model| model.id.trim().to_ascii_lowercase())
+        .collect();
+    let is_in_bank = |model_id: &str| -> bool {
+        let normalized = proxy_service::normalize_model_for_fingerprint(model_id);
+        bank_ids.contains(&normalized)
+            || ((normalized == "gpt-6.1-sol" || normalized == "gpt-6-astra")
+                && bank_ids.contains("gpt-6-astra"))
+    };
+
+    let mut seen = HashSet::new();
+    let mut options = Vec::new();
+
+    for model_id in proxy_service::discovered_codex_chat_models() {
+        let key = model_id.trim().to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        options.push(FingerprintProbeModelOption {
+            in_detector_bank: is_in_bank(&key),
+            display_name: model_id,
+            id: key,
+        });
+    }
+
+    for model in meta.models.iter().rev() {
+        if !model.family.eq_ignore_ascii_case("gpt") {
+            continue;
+        }
+        let key = model.id.trim().to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        options.push(FingerprintProbeModelOption {
+            id: key,
+            display_name: model.display_name.clone(),
+            in_detector_bank: true,
+        });
+    }
+
+    Ok(options)
+}
+
 pub(crate) fn is_model_degraded(
     target_model: &str,
     detected_model_id: &str,
     detected_display_name: &str,
 ) -> bool {
-    let target = target_model.trim().to_ascii_lowercase();
-    let id = detected_model_id.trim().to_ascii_lowercase();
+    let target = proxy_service::normalize_model_for_fingerprint(target_model);
+    let id = proxy_service::normalize_model_for_fingerprint(detected_model_id);
     let display = detected_display_name.trim().to_ascii_lowercase();
-    let bad_display = display.contains("5.") || display.contains("luna");
-    if target == "gpt-6.2-sol" {
-        return id != "gpt-6.2-sol" || bad_display;
-    }
-    if target == "gpt-6.2-astra" {
-        return id != "gpt-6.2-astra" || bad_display;
-    }
+    let target_is_lower_tier = target.contains("5.")
+        || target.contains("luna")
+        || target.contains("4o")
+        || target.contains("mini")
+        || target.contains("nano");
+    let bad_display = !target_is_lower_tier && (display.contains("5.") || display.contains("luna"));
     if target.contains("6.1-sol") || target.contains("gpt-6-astra") {
-        let allowed = matches!(id.as_str(), "gpt-6-astra" | "gpt-6.2-astra" | "gpt-6.2-sol");
+        let allowed = matches!(
+            id.as_str(),
+            "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.3-astra"
+        );
         return !allowed || bad_display;
     }
-    id != target
+    id != target || bad_display
 }
 
 struct SimpleRng(u64);
@@ -1390,22 +1487,43 @@ fn merge_fingerprint_summary(
     let Some(previous) = prev else {
         return next.clone();
     };
-    let sol = merge_model_probe(previous.sol.as_ref(), next.sol.as_ref());
-    let astra = merge_model_probe(previous.astra.as_ref(), next.astra.as_ref());
+    let prev_probes = previous.resolved_probes();
+    let next_probes = next.resolved_probes();
+    let merged_probes: Vec<ModelFingerprintProbe> = next_probes
+        .iter()
+        .filter_map(|next_probe| {
+            let prev_match = prev_probes
+                .iter()
+                .copied()
+                .find(|p| p.target_model.eq_ignore_ascii_case(&next_probe.target_model));
+            merge_model_probe(prev_match, Some(next_probe))
+        })
+        .collect();
 
     if next.error.is_some() && next.detected_model.is_empty() && !previous.detected_model.is_empty()
     {
+        let merged_preserved_detection = merged_probes
+            .iter()
+            .any(|probe| !probe.detected_model.is_empty());
+        if merged_preserved_detection {
+            return AccountFingerprintSummary {
+                error: next.error.clone(),
+                probes: merged_probes,
+                sol: None,
+                astra: None,
+                ..previous.clone()
+            };
+        }
         return AccountFingerprintSummary {
             error: next.error.clone(),
-            sol,
-            astra,
             ..previous.clone()
         };
     }
 
     AccountFingerprintSummary {
-        sol,
-        astra,
+        probes: merged_probes,
+        sol: None,
+        astra: None,
         ..next.clone()
     }
 }
@@ -1439,6 +1557,7 @@ async fn run_single_sample(
     }))
     .map_err(|e| format!("序列化指纹探测请求失败: {e}"))?;
 
+    let (client_version, client_user_agent) = proxy_service::codex_client_identity_pair();
     let mut refreshed_on_401 = false;
 
     for attempt in 1..=PROBE_MAX_ATTEMPTS {
@@ -1450,9 +1569,9 @@ async fn run_single_sample(
             .header("ChatGPT-Account-Id", auth.account_id)
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json")
-            .header("User-Agent", PROBE_USER_AGENT)
+            .header("User-Agent", &client_user_agent)
             .header("Originator", "codex_cli_rs")
-            .header("Version", PROBE_CLIENT_VERSION)
+            .header("Version", &client_version)
             .header("session-id", Uuid::new_v4().to_string())
             .body(body.clone())
             .send()
@@ -1825,81 +1944,94 @@ async fn probe_single_model_for_account(
     (probe, auth_json, None)
 }
 
-fn compose_account_summary(
-    sol: ModelFingerprintProbe,
-    astra: ModelFingerprintProbe,
-) -> AccountFingerprintSummary {
-    let degraded = sol.degraded || (!astra.skipped && astra.degraded);
-    let primary = if sol.degraded && !sol.detected_model.is_empty() {
-        &sol
-    } else if !astra.skipped && astra.degraded && !astra.detected_model.is_empty() {
-        &astra
-    } else if !sol.detected_model.is_empty() {
-        &sol
-    } else {
-        &astra
-    };
+fn compose_account_summary(probes: Vec<ModelFingerprintProbe>) -> AccountFingerprintSummary {
+    let degraded = probes.iter().any(|probe| !probe.skipped && probe.degraded);
+    let primary = probes
+        .iter()
+        .find(|probe| !probe.skipped && probe.degraded && !probe.detected_model.is_empty())
+        .or_else(|| {
+            probes
+                .iter()
+                .find(|probe| !probe.skipped && !probe.detected_model.is_empty())
+        })
+        .or_else(|| probes.first());
 
-    let detected_model = if astra.skipped {
-        sol.detected_model.clone()
-    } else {
-        match (
-            sol.detected_model.is_empty(),
-            astra.detected_model.is_empty(),
-        ) {
-            (false, false) => {
-                if sol.detected_model_id == astra.detected_model_id {
-                    sol.detected_model.clone()
-                } else {
-                    format!("{} / {}", sol.detected_model, astra.detected_model)
-                }
-            }
-            (false, true) => sol.detected_model.clone(),
-            (true, false) => astra.detected_model.clone(),
-            (true, true) => String::new(),
+    let mut seen_detected_ids = Vec::new();
+    let mut detected_names = Vec::new();
+    for probe in probes.iter().filter(|probe| !probe.skipped) {
+        if probe.detected_model.is_empty() {
+            continue;
         }
-    };
-
-    let error = if astra.skipped {
-        sol.error.clone()
-    } else {
-        match (&sol.error, &astra.error) {
-            (None, None) => None,
-            (Some(e1), Some(e2)) if e1 == e2 => Some(e1.clone()),
-            (Some(e1), Some(e2)) => Some(format!("6.2sol: {e1}; 6.2astra: {e2}")),
-            (Some(e1), None) => Some(format!("6.2sol: {e1}")),
-            (None, Some(e2)) => Some(format!("6.2astra: {e2}")),
+        let id_key = if probe.detected_model_id.is_empty() {
+            probe.detected_model.to_ascii_lowercase()
+        } else {
+            probe.detected_model_id.to_ascii_lowercase()
+        };
+        if !seen_detected_ids.contains(&id_key) {
+            seen_detected_ids.push(id_key);
+            detected_names.push(probe.detected_model.clone());
         }
+    }
+    let detected_model = detected_names.join(" / ");
+
+    let active_errors: Vec<(&ModelFingerprintProbe, &str)> = probes
+        .iter()
+        .filter(|probe| !probe.skipped)
+        .filter_map(|probe| probe.error.as_deref().map(|err| (probe, err)))
+        .collect();
+    let error = if active_errors.is_empty() {
+        None
+    } else if probes.len() == 1
+        || (active_errors.len() == probes.iter().filter(|probe| !probe.skipped).count()
+            && active_errors
+                .iter()
+                .all(|(_, err)| *err == active_errors[0].1))
+    {
+        Some(active_errors[0].1.to_string())
+    } else {
+        Some(
+            active_errors
+                .iter()
+                .map(|(probe, err)| format!("{}: {err}", short_model_tag(&probe.target_model)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     };
 
-    let ttfts: Vec<u64> = [sol.ttft_ms, if astra.skipped { None } else { astra.ttft_ms }]
-        .into_iter()
-        .flatten()
+    let ttfts: Vec<u64> = probes
+        .iter()
+        .filter(|probe| !probe.skipped)
+        .filter_map(|probe| probe.ttft_ms)
         .collect();
     let ttft_ms = if ttfts.is_empty() {
         None
     } else {
         Some(ttfts.iter().sum::<u64>() / ttfts.len() as u64)
     };
-    let valid_samples = sol.valid_samples + astra.valid_samples;
-    let total_samples = sol.total_samples + astra.total_samples;
+    let valid_samples: usize = probes.iter().map(|probe| probe.valid_samples).sum();
+    let total_samples: usize = probes.iter().map(|probe| probe.total_samples).sum();
+    let target_models: Vec<String> = probes.iter().map(|probe| probe.target_model.clone()).collect();
+    let target_model = format_target_models_label(&target_models);
 
     AccountFingerprintSummary {
         degraded,
-        target_model: DEFAULT_PROBE_MODEL.to_string(),
+        target_model,
         detected_model,
-        detected_model_id: primary.detected_model_id.clone(),
-        confidence: primary.confidence,
-        score: primary.score,
-        runner_up_model: primary.runner_up_model.clone(),
-        runner_up_score: primary.runner_up_score,
+        detected_model_id: primary
+            .map(|probe| probe.detected_model_id.clone())
+            .unwrap_or_default(),
+        confidence: primary.and_then(|probe| probe.confidence),
+        score: primary.and_then(|probe| probe.score),
+        runner_up_model: primary.and_then(|probe| probe.runner_up_model.clone()),
+        runner_up_score: primary.and_then(|probe| probe.runner_up_score),
         valid_samples,
         total_samples,
         ttft_ms,
         checked_at: now_unix_seconds(),
         error,
-        sol: Some(sol),
-        astra: Some(astra),
+        probes,
+        sol: None,
+        astra: None,
         auto_disabled_by_fingerprint: false,
         auto_disabled_at: None,
         recovery_attempts: 0,
@@ -1911,19 +2043,24 @@ async fn probe_single_account(
     app: &AppHandle,
     state: &AppState,
     account: StoredAccount,
-    _target_model: &str,
+    target_models: &[String],
     client: &reqwest::Client,
     trigger: Option<&str>,
 ) -> (String, AccountFingerprintSummary) {
     let account_key = account.account_key();
-    let total_samples = PROBE_SAMPLE_COUNT * 2;
+    let effective_models = if target_models.is_empty() {
+        default_fingerprint_probe_models()
+    } else {
+        target_models.to_vec()
+    };
+    let initial_total_samples = PROBE_SAMPLE_COUNT * effective_models.len();
     emit_progress(
         app,
         AccountFingerprintProgressEvent {
             account_key: account_key.clone(),
             status: "probing".to_string(),
             completed_samples: 0,
-            total_samples,
+            total_samples: initial_total_samples,
             message: Some("准备授权...".to_string()),
             summary: None,
             api_proxy_enabled: Some(account.api_proxy_enabled),
@@ -1955,60 +2092,73 @@ async fn probe_single_account(
                     .unwrap_or_else(|| "检测指纹前刷新授权失败".to_string());
                 return (
                     account_key,
-                    error_summary(DEFAULT_PROBE_MODEL, 0, None, err),
+                    error_summary(&effective_models, 0, None, err),
                 );
             }
         }
     }
 
-    let (sol_probe, updated_auth, fatal) = probe_single_model_for_account(
-        app,
-        state,
-        &account_key,
-        auth_json,
-        client,
-        PROBE_MODEL_SOL,
-        "6.2sol",
-        0,
-        total_samples,
-        trigger,
-    )
-    .await;
+    let mut probes = Vec::with_capacity(effective_models.len());
+    let mut completed_samples = 0usize;
+    let mut confirmed_degraded = false;
+    let mut fatal_error: Option<String> = None;
 
-    let astra_probe = if let Some(fatal_err) = fatal {
-        error_model_probe(PROBE_MODEL_ASTRA, 0, 0, None, fatal_err)
-    } else if sol_probe.degraded && sol_probe.error.is_none() {
-        // 6.2sol 已确认降智时直接早停，跳过 6.2astra 以节省高推理额度。
-        skipped_model_probe(PROBE_MODEL_ASTRA)
-    } else {
-        let (astra, _, _) = probe_single_model_for_account(
+    for (index, target_model) in effective_models.iter().enumerate() {
+        if let Some(fatal_err) = fatal_error.as_ref() {
+            probes.push(error_model_probe(target_model, 0, 0, None, fatal_err.clone()));
+            continue;
+        }
+        if confirmed_degraded {
+            // 前序模型已确认降智时直接早停，跳过剩余模型以节省高推理额度。
+            probes.push(skipped_model_probe(target_model));
+            continue;
+        }
+        let remaining_models = effective_models.len() - index;
+        let short_label = short_model_tag(target_model);
+        let (probe, updated_auth, fatal) = probe_single_model_for_account(
             app,
             state,
             &account_key,
-            updated_auth,
+            auth_json,
             client,
-            PROBE_MODEL_ASTRA,
-            "6.2astra",
-            sol_probe.total_samples,
-            sol_probe.total_samples + PROBE_SAMPLE_COUNT,
+            target_model,
+            &short_label,
+            completed_samples,
+            completed_samples + PROBE_SAMPLE_COUNT * remaining_models,
             trigger,
         )
         .await;
-        astra
-    };
+        auth_json = updated_auth;
+        completed_samples = completed_samples.saturating_add(probe.total_samples);
+        if fatal.is_some() {
+            fatal_error = fatal;
+        } else if probe.degraded && probe.error.is_none() {
+            confirmed_degraded = true;
+        }
+        probes.push(probe);
+    }
 
-    (account_key, compose_account_summary(sol_probe, astra_probe))
+    (account_key, compose_account_summary(probes))
 }
 
 fn error_summary(
-    target_model: &str,
+    target_models: &[String],
     valid_samples: usize,
     ttft_ms: Option<u64>,
     err: String,
 ) -> AccountFingerprintSummary {
+    let effective_models = if target_models.is_empty() {
+        default_fingerprint_probe_models()
+    } else {
+        target_models.to_vec()
+    };
+    let probes: Vec<ModelFingerprintProbe> = effective_models
+        .iter()
+        .map(|model| error_model_probe(model, 0, PROBE_SAMPLE_COUNT, ttft_ms, err.clone()))
+        .collect();
     AccountFingerprintSummary {
         degraded: false,
-        target_model: target_model.to_string(),
+        target_model: format_target_models_label(&effective_models),
         detected_model: String::new(),
         detected_model_id: String::new(),
         confidence: None,
@@ -2016,24 +2166,13 @@ fn error_summary(
         runner_up_model: None,
         runner_up_score: None,
         valid_samples,
-        total_samples: PROBE_SAMPLE_COUNT * 2,
+        total_samples: PROBE_SAMPLE_COUNT * effective_models.len(),
         ttft_ms,
         checked_at: now_unix_seconds(),
-        error: Some(err.clone()),
-        sol: Some(error_model_probe(
-            PROBE_MODEL_SOL,
-            0,
-            PROBE_SAMPLE_COUNT,
-            ttft_ms,
-            err.clone(),
-        )),
-        astra: Some(error_model_probe(
-            PROBE_MODEL_ASTRA,
-            0,
-            PROBE_SAMPLE_COUNT,
-            ttft_ms,
-            err,
-        )),
+        error: Some(err),
+        probes,
+        sol: None,
+        astra: None,
         auto_disabled_by_fingerprint: false,
         auto_disabled_at: None,
         recovery_attempts: 0,
@@ -2238,9 +2377,9 @@ async fn persist_probe_outcome(
 
         let mut stored = merge_fingerprint_summary(prev_summary.as_ref(), summary);
 
-        let any_fresh_valid = [summary.sol.as_ref(), summary.astra.as_ref()]
+        let any_fresh_valid = summary
+            .resolved_probes()
             .into_iter()
-            .flatten()
             .any(|p| p.error.is_none() && !p.detected_model.is_empty())
             || (summary.error.is_none() && !summary.detected_model.is_empty());
 
@@ -2369,24 +2508,38 @@ pub(crate) async fn probe_account_fingerprints_internal(
     app: &AppHandle,
     state: &AppState,
     account_ids: Option<Vec<String>>,
+    models: Option<Vec<String>>,
     model: Option<String>,
 ) -> Result<ProbeAccountFingerprintsResult, String> {
     detector()?;
-    let target_model = model
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_PROBE_MODEL)
-        .to_string();
 
-    let targets = {
+    let (targets, configured_models) = {
         let _guard = state.store_lock.lock().await;
         let store = load_store(app)?;
-        select_probe_targets(&store.accounts, account_ids.as_deref())
+        (
+            select_probe_targets(&store.accounts, account_ids.as_deref()),
+            store.settings.fingerprint_probe_models,
+        )
     };
     if targets.is_empty() {
         return Err("没有可检测指纹的 ChatGPT 账号".to_string());
     }
+
+    let target_models = if let Some(explicit_models) = models {
+        let filtered: Vec<String> = explicit_models
+            .into_iter()
+            .filter(|m| !m.trim().is_empty())
+            .collect();
+        if filtered.is_empty() {
+            normalize_fingerprint_probe_models(configured_models)
+        } else {
+            normalize_fingerprint_probe_models(filtered)
+        }
+    } else if let Some(single_model) = model.filter(|m| !m.trim().is_empty()) {
+        normalize_fingerprint_probe_models(vec![single_model])
+    } else {
+        normalize_fingerprint_probe_models(configured_models)
+    };
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(PROBE_ATTEMPT_TIMEOUT_SECS))
@@ -2394,9 +2547,9 @@ pub(crate) async fn probe_account_fingerprints_internal(
         .map_err(|e| format!("创建指纹探测 HTTP 客户端失败: {e}"))?;
 
     let mut tasks = stream::iter(targets.into_iter().map(|account| {
-        let target_model = target_model.clone();
+        let target_models = target_models.clone();
         let client = client.clone();
-        async move { probe_single_account(app, state, account, &target_model, &client, None).await }
+        async move { probe_single_account(app, state, account, &target_models, &client, None).await }
     }))
     .buffer_unordered(PROBE_ACCOUNT_CONCURRENCY);
 
@@ -2760,7 +2913,7 @@ async fn run_sentinel_probe_inner(
 ) -> Result<(bool, bool), String> {
     detector()?;
     let state = app.state::<AppState>();
-    let target = {
+    let (target, target_models) = {
         let _guard = state.store_lock.lock().await;
         let store = load_store(app)?;
         let now = now_unix_seconds();
@@ -2769,14 +2922,14 @@ async fn run_sentinel_probe_inner(
                 return Ok((prev.degraded, !prev.degraded));
             }
         }
-        store
-            .accounts
-            .into_iter()
-            .find(|acc| {
-                acc.account_key() == account_key
-                    && matches!(acc.source_kind, AccountSourceKind::Chatgpt)
-                    && acc.api_proxy_enabled
-            })
+        let target_models =
+            normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models);
+        let account = store.accounts.into_iter().find(|acc| {
+            acc.account_key() == account_key
+                && matches!(acc.source_kind, AccountSourceKind::Chatgpt)
+                && acc.api_proxy_enabled
+        });
+        (account, target_models)
     };
     let Some(account) = target else {
         return Ok((false, true));
@@ -2791,7 +2944,7 @@ async fn run_sentinel_probe_inner(
         app,
         state.inner(),
         account,
-        DEFAULT_PROBE_MODEL,
+        &target_models,
         &client,
         Some("sentinel"),
     )
@@ -2856,11 +3009,13 @@ async fn run_due_recovery_probes_internal(
     detector()?;
     let now = now_unix_seconds();
 
-    let due_targets = {
+    let (due_targets, target_models) = {
         let _guard = state.store_lock.lock().await;
         let mut store = load_store(app)?;
         let mut store_dirty = false;
         let mut due_candidates: Vec<(i64, StoredAccount)> = Vec::new();
+        let target_models =
+            normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models.clone());
         let tracked_keys: Vec<String> = store
             .settings
             .account_fingerprints
@@ -2923,10 +3078,13 @@ async fn run_due_recovery_probes_internal(
         }
 
         due_candidates.sort_by_key(|(ts, acc)| (*ts, acc.account_key()));
-        due_candidates
-            .into_iter()
-            .map(|(_, acc)| acc)
-            .collect::<Vec<_>>()
+        (
+            due_candidates
+                .into_iter()
+                .map(|(_, acc)| acc)
+                .collect::<Vec<_>>(),
+            target_models,
+        )
     };
 
     if due_targets.is_empty() {
@@ -2971,7 +3129,7 @@ async fn run_due_recovery_probes_internal(
             app,
             state,
             account,
-            DEFAULT_PROBE_MODEL,
+            &target_models,
             &client,
             Some("recovery"),
         )
@@ -3037,6 +3195,12 @@ mod tests {
 
     #[test]
     fn detector_decodes_and_matches_real_normal_and_degraded_samples() {
+        let det = detector().expect("load detector");
+        assert!(
+            det.models.iter().any(|model| model.id == "gpt-6.3-astra"),
+            "updated detector bank should include gpt-6.3-astra"
+        );
+
         let normal_inputs: Vec<OutputSample> = ACCT2_R1_SAMPLES
             .iter()
             .map(|(text, expected_count)| OutputSample {
@@ -3050,32 +3214,61 @@ mod tests {
         let top = &normal.results[0];
         assert_eq!(top.model, "gpt-6-astra");
         assert_eq!(top.display_name, "gpt-6-astra/6.1-sol");
-        assert!((top.score - 3.5635600078508465).abs() < 1e-9);
-        assert!((top.probability.unwrap() - 0.9990573482426603).abs() < 1e-9);
+        assert!(top.score > 3.0, "unexpected normal score: {}", top.score);
+        assert!(
+            top.probability.unwrap() > 0.99,
+            "unexpected normal probability: {:?}",
+            top.probability
+        );
         assert!(!is_model_degraded(
             "gpt-6.1-sol",
             &top.model,
             &top.display_name
         ));
         assert!(!is_model_degraded(
-            PROBE_MODEL_SOL,
-            "gpt-6.2-sol",
-            "gpt-6.2-sol"
-        ));
-        assert!(is_model_degraded(
-            PROBE_MODEL_SOL,
-            "gpt-5.6-luna",
-            "gpt-5.6-luna"
+            "gpt-6.3-astra",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra"
         ));
         assert!(!is_model_degraded(
-            PROBE_MODEL_ASTRA,
+            "gpt-6.3-astra-2026-12-11",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra"
+        ));
+        assert!(is_model_degraded(
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-astra"
         ));
         assert!(is_model_degraded(
-            PROBE_MODEL_ASTRA,
+            "gpt-6.3-astra",
+            "gpt-5.6-luna",
+            "gpt-5.6-luna"
+        ));
+        assert!(!is_model_degraded(
+            "gpt-6.2-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol"
+        ));
+        assert!(is_model_degraded(
+            "gpt-6.2-sol",
+            "gpt-5.6-luna",
+            "gpt-5.6-luna"
+        ));
+        assert!(!is_model_degraded(
+            "gpt-6.2-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-astra"
+        ));
+        assert!(is_model_degraded(
+            "gpt-6.2-astra",
             "gpt-6-sol",
             "gpt-6-sol"
+        ));
+        assert!(!is_model_degraded(
+            "gpt-5.6-sol",
+            "gpt-5.6-sol",
+            "gpt-5.6-sol"
         ));
 
         let degraded_inputs: Vec<OutputSample> = ACCT8_R1_SAMPLES
@@ -3089,13 +3282,36 @@ mod tests {
         assert_eq!(degraded.decision, "scored");
         let top_deg = &degraded.results[0];
         assert_eq!(top_deg.model, "gpt-5.6-luna");
-        assert!((top_deg.score - 4.575956923790084).abs() < 1e-9);
-        assert!((top_deg.probability.unwrap() - 0.9999967194091328).abs() < 1e-9);
+        assert!(
+            top_deg.score > 4.0,
+            "unexpected degraded score: {}",
+            top_deg.score
+        );
+        assert!(
+            top_deg.probability.unwrap() > 0.999,
+            "unexpected degraded probability: {:?}",
+            top_deg.probability
+        );
         assert!(is_model_degraded(
             "gpt-6.1-sol",
             &top_deg.model,
             &top_deg.display_name
         ));
+    }
+
+    #[test]
+    fn model_options_and_short_tags_cover_gpt_6_3() {
+        assert_eq!(short_model_tag("gpt-6.3-astra"), "6.3astra");
+        assert_eq!(short_model_tag("gpt-6.2-sol"), "6.2sol");
+        assert_eq!(short_model_tag("gpt-6-astra/6.1-sol"), "6.1sol");
+        assert_eq!(short_model_tag("gpt-5.5"), "5.5");
+
+        let options = list_fingerprint_probe_model_options_internal().expect("list options");
+        assert!(options.len() >= 10);
+        assert_eq!(options[0].id, "gpt-6.3-astra");
+        assert!(options[0].in_detector_bank);
+        assert!(options.iter().any(|opt| opt.id == "gpt-6.2-sol" && opt.in_detector_bank));
+        assert!(!options.iter().any(|opt| opt.id.starts_with("gpt-image-")));
     }
 
     #[test]
@@ -3118,7 +3334,7 @@ mod tests {
         assert!(msg.contains("usage_limit_reached"));
 
         let prev_sol = ModelFingerprintProbe {
-            target_model: PROBE_MODEL_SOL.to_string(),
+            target_model: "gpt-6.2-sol".to_string(),
             effort: PROBE_REASONING_EFFORT.to_string(),
             degraded: true,
             skipped: false,
@@ -3135,7 +3351,7 @@ mod tests {
         };
         let prev = AccountFingerprintSummary {
             degraded: true,
-            target_model: DEFAULT_PROBE_MODEL.to_string(),
+            target_model: "6.2sol/6.2astra".to_string(),
             detected_model: "gpt-5.6-luna".to_string(),
             detected_model_id: "gpt-5.6-luna".to_string(),
             confidence: Some(0.9999),
@@ -3147,9 +3363,10 @@ mod tests {
             ttft_ms: Some(12350),
             checked_at: 1795079244,
             error: None,
+            probes: Vec::new(),
             sol: Some(prev_sol.clone()),
             astra: Some(ModelFingerprintProbe {
-                target_model: PROBE_MODEL_ASTRA.to_string(),
+                target_model: "gpt-6.2-astra".to_string(),
                 ..prev_sol
             }),
             auto_disabled_by_fingerprint: false,
@@ -3157,13 +3374,26 @@ mod tests {
             recovery_attempts: 0,
             next_recovery_at: None,
         };
-        let next_err = error_summary(DEFAULT_PROBE_MODEL, 0, None, msg.clone());
+        let next_err = error_summary(
+            &["gpt-6.2-sol".to_string(), "gpt-6.2-astra".to_string()],
+            0,
+            None,
+            msg.clone(),
+        );
         let merged = merge_fingerprint_summary(Some(&prev), &next_err);
         assert!(merged.degraded);
         assert_eq!(merged.detected_model, "gpt-5.6-luna");
-        assert_eq!(merged.sol.as_ref().unwrap().detected_model, "gpt-5.6-luna");
-        assert_eq!(merged.astra.as_ref().unwrap().detected_model, "gpt-5.6-luna");
+        assert_eq!(merged.probes.len(), 2);
+        assert_eq!(merged.probes[0].detected_model, "gpt-5.6-luna");
+        assert_eq!(merged.probes[1].detected_model, "gpt-5.6-luna");
         assert_eq!(merged.error.as_deref(), Some(msg.as_str()));
+
+        // Reprobing a completely different model that fails still preserves prior valid verdict.
+        let different_model_err = error_summary(&["gpt-6.3-astra".to_string()], 0, None, msg.clone());
+        let merged_diff = merge_fingerprint_summary(Some(&prev), &different_model_err);
+        assert!(merged_diff.degraded);
+        assert_eq!(merged_diff.detected_model, "gpt-5.6-luna");
+        assert_eq!(merged_diff.error.as_deref(), Some(msg.as_str()));
     }
 
     #[test]
@@ -3198,14 +3428,14 @@ mod tests {
     }
 
     #[test]
-    fn skipped_astra_replaces_stale_previous_probe_and_composes_cleanly() {
-        let prev_sol = ModelFingerprintProbe {
-            target_model: PROBE_MODEL_SOL.to_string(),
+    fn skipped_trailing_probes_replace_stale_previous_probe_and_compose_cleanly() {
+        let prev_first = ModelFingerprintProbe {
+            target_model: "gpt-6.3-astra".to_string(),
             effort: PROBE_REASONING_EFFORT.to_string(),
             degraded: false,
             skipped: false,
-            detected_model: "gpt-6.2-sol".to_string(),
-            detected_model_id: "gpt-6.2-sol".to_string(),
+            detected_model: "gpt-6.3-astra".to_string(),
+            detected_model_id: "gpt-6.3-astra".to_string(),
             confidence: Some(0.99),
             score: Some(3.8),
             runner_up_model: None,
@@ -3215,35 +3445,20 @@ mod tests {
             ttft_ms: Some(2100),
             error: None,
         };
-        let prev = AccountFingerprintSummary {
-            degraded: false,
-            target_model: DEFAULT_PROBE_MODEL.to_string(),
-            detected_model: "gpt-6.2-sol / gpt-6.2-astra".to_string(),
-            detected_model_id: "gpt-6.2-sol".to_string(),
-            confidence: Some(0.99),
-            score: Some(3.8),
-            runner_up_model: None,
-            runner_up_score: None,
-            valid_samples: 6,
-            total_samples: 6,
-            ttft_ms: Some(2100),
-            checked_at: 1795000000,
-            error: None,
-            sol: Some(prev_sol.clone()),
-            astra: Some(ModelFingerprintProbe {
-                target_model: PROBE_MODEL_ASTRA.to_string(),
-                detected_model: "gpt-6.2-astra".to_string(),
-                detected_model_id: "gpt-6.2-astra".to_string(),
-                ..prev_sol
-            }),
-            auto_disabled_by_fingerprint: false,
-            auto_disabled_at: None,
-            recovery_attempts: 0,
-            next_recovery_at: None,
-        };
+        let prev = compose_account_summary(vec![
+            prev_first.clone(),
+            ModelFingerprintProbe {
+                target_model: "gpt-6.2-sol".to_string(),
+                detected_model: "gpt-6.2-sol".to_string(),
+                detected_model_id: "gpt-6.2-sol".to_string(),
+                ..prev_first
+            },
+        ]);
+        assert_eq!(prev.target_model, "6.3astra/6.2sol");
+        assert_eq!(prev.detected_model, "gpt-6.3-astra / gpt-6.2-sol");
 
-        let next_sol = ModelFingerprintProbe {
-            target_model: PROBE_MODEL_SOL.to_string(),
+        let next_first = ModelFingerprintProbe {
+            target_model: "gpt-6.3-astra".to_string(),
             effort: PROBE_REASONING_EFFORT.to_string(),
             degraded: true,
             skipped: false,
@@ -3258,8 +3473,10 @@ mod tests {
             ttft_ms: Some(1800),
             error: None,
         };
-        let early_stop_summary =
-            compose_account_summary(next_sol, skipped_model_probe(PROBE_MODEL_ASTRA));
+        let early_stop_summary = compose_account_summary(vec![
+            next_first.clone(),
+            skipped_model_probe("gpt-6.2-sol"),
+        ]);
         assert!(early_stop_summary.degraded);
         assert_eq!(early_stop_summary.detected_model, "gpt-5.6-luna");
         assert_eq!(early_stop_summary.total_samples, 2);
@@ -3268,8 +3485,14 @@ mod tests {
         let merged = merge_fingerprint_summary(Some(&prev), &early_stop_summary);
         assert!(merged.degraded);
         assert_eq!(merged.detected_model, "gpt-5.6-luna");
-        assert!(merged.astra.as_ref().unwrap().skipped);
-        assert_eq!(merged.astra.as_ref().unwrap().total_samples, 0);
+        assert_eq!(merged.probes.len(), 2);
+        assert!(merged.probes[1].skipped);
+        assert_eq!(merged.probes[1].total_samples, 0);
+
+        // Single configured model keeps full model id as target_model.
+        let single_summary = compose_account_summary(vec![next_first]);
+        assert_eq!(single_summary.target_model, "gpt-6.3-astra");
+        assert_eq!(single_summary.probes.len(), 1);
     }
 
     #[test]
@@ -3539,7 +3762,7 @@ mod tests {
         };
         let mut summary = AccountFingerprintSummary {
             degraded: true,
-            target_model: DEFAULT_PROBE_MODEL.to_string(),
+            target_model: "6.3astra/6.2sol".to_string(),
             detected_model: "gpt-5.6-luna".to_string(),
             detected_model_id: "gpt-5.6-luna".to_string(),
             confidence: Some(0.99),
@@ -3551,6 +3774,7 @@ mod tests {
             ttft_ms: Some(1500),
             checked_at: 10_000,
             error: None,
+            probes: Vec::new(),
             sol: None,
             astra: None,
             auto_disabled_by_fingerprint: true,

@@ -1,6 +1,7 @@
 import type {
   AccountFingerprintSummary,
   AccountSummary,
+  FingerprintProbeModelOption,
 } from "../../types/app";
 
 export type AccountGroup = {
@@ -96,7 +97,12 @@ export type UiCopy = {
   fingerprintTtft: string;
   fingerprintCheckedAt: string;
   fingerprintCheckedPrefix: string;
-  fingerprintEmpty: string;
+  fingerprintEmpty: (models: string[]) => string;
+  fingerprintConfigureModels: string;
+  fingerprintCustomModelPlaceholder: string;
+  fingerprintAddModel: string;
+  fingerprintResetDefault: string;
+  fingerprintNotInBank: string;
   fingerprintNextRecovery: string;
   fingerprintAutoDisabledHint: string;
   enableToggleLabel: string;
@@ -104,6 +110,10 @@ export type UiCopy = {
 
 export type AccountsGridProps = {
   accountFingerprints?: Record<string, AccountFingerprintSummary>;
+  fingerprintProbeModels?: string[];
+  fingerprintProbeModelOptions?: FingerprintProbeModelOption[];
+  savingFingerprintModels?: boolean;
+  onUpdateFingerprintProbeModels?: (models: string[]) => void;
   probingAccountKeys?: string[];
   probingAllFingerprints?: boolean;
   onProbeFingerprints?: (accounts?: AccountSummary[]) => Promise<void>;

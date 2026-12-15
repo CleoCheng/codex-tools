@@ -126,7 +126,24 @@ export function installPreviewBackend() {
       if (command === "get_cloudflared_status")
         return DEFAULT_CLOUDFLARED_STATUS;
       if (command === "get_api_proxy_supported_models")
-        return ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-image-2"];
+        return ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-image-2"];
+      if (command === "list_fingerprint_probe_model_options")
+        return [
+          { id: "gpt-6.3-astra", displayName: "gpt-6.3-astra", inDetectorBank: true },
+          { id: "gpt-6.2-sol", displayName: "gpt-6.2-sol", inDetectorBank: true },
+          { id: "gpt-6.2-astra", displayName: "gpt-6.2-astra", inDetectorBank: true },
+          { id: "gpt-6-astra", displayName: "gpt-6-astra", inDetectorBank: true },
+          { id: "gpt-6.1-sol", displayName: "gpt-6.1-sol", inDetectorBank: true },
+          { id: "gpt-6.1-terra", displayName: "gpt-6.1-terra", inDetectorBank: true },
+          { id: "gpt-6-sol", displayName: "gpt-6-sol", inDetectorBank: true },
+          { id: "gpt-6-luna", displayName: "gpt-6-luna", inDetectorBank: true },
+          { id: "gpt-5.6-sol", displayName: "gpt-5.6-sol", inDetectorBank: true },
+          { id: "gpt-5.6-terra", displayName: "gpt-5.6-terra", inDetectorBank: true },
+          { id: "gpt-5.6-luna", displayName: "gpt-5.6-luna", inDetectorBank: true },
+          { id: "gpt-5.5", displayName: "gpt-5.5", inDetectorBank: true },
+          { id: "gpt-5.4", displayName: "gpt-5.4", inDetectorBank: true },
+          { id: "gpt-4o", displayName: "gpt-4o", inDetectorBank: true },
+        ];
       if (
         [
           "list_api_proxy_keys",
@@ -215,52 +232,45 @@ export function installPreviewBackend() {
         return { id: payload?.id, status: "alreadyActive", accounts };
       if (command === "probe_account_fingerprints") {
         const fingerprints = { ...(settings.accountFingerprints ?? {}) };
+        const configuredModels =
+          settings.fingerprintProbeModels?.length > 0
+            ? settings.fingerprintProbeModels
+            : ["gpt-6.3-astra", "gpt-6.2-sol"];
         for (const account of accounts) {
           if (account.sourceKind !== "chatgpt") continue;
+          const probes = configuredModels.map((model, index) => ({
+            targetModel: model,
+            effort: "xhigh",
+            degraded: false,
+            detectedModel: model,
+            detectedModelId: model,
+            confidence: 0.999,
+            score: 3.6 + index * 0.05,
+            runnerUpModel: "gpt-6-astra/6.1-sol",
+            runnerUpScore: 1.9,
+            validSamples: 3,
+            totalSamples: 3,
+            ttftMs: 4100 + index * 150,
+            error: null,
+          }));
           fingerprints[account.accountKey] = {
             degraded: false,
-            targetModel: "6.2sol/6.2astra",
-            detectedModel: "gpt-6.2-sol / gpt-6.2-astra",
-            detectedModelId: "gpt-6.2-sol",
+            targetModel:
+              configuredModels.length === 1
+                ? configuredModels[0]
+                : configuredModels.join("/"),
+            detectedModel: configuredModels.join(" / "),
+            detectedModelId: configuredModels[0],
             confidence: 0.999,
-            score: 3.56,
+            score: 3.6,
             runnerUpModel: "gpt-6-astra/6.1-sol",
-            runnerUpScore: 1.97,
-            validSamples: 6,
-            totalSamples: 6,
+            runnerUpScore: 1.9,
+            validSamples: probes.length * 3,
+            totalSamples: probes.length * 3,
             ttftMs: 4200,
             checkedAt: Math.floor(Date.now() / 1000),
             error: null,
-            sol: {
-              targetModel: "gpt-6.2-sol",
-              effort: "xhigh",
-              degraded: false,
-              detectedModel: "gpt-6.2-sol",
-              detectedModelId: "gpt-6.2-sol",
-              confidence: 0.999,
-              score: 3.56,
-              runnerUpModel: "gpt-6-astra/6.1-sol",
-              runnerUpScore: 1.97,
-              validSamples: 3,
-              totalSamples: 3,
-              ttftMs: 4100,
-              error: null,
-            },
-            astra: {
-              targetModel: "gpt-6.2-astra",
-              effort: "xhigh",
-              degraded: false,
-              detectedModel: "gpt-6.2-astra",
-              detectedModelId: "gpt-6.2-astra",
-              confidence: 0.999,
-              score: 3.61,
-              runnerUpModel: "gpt-6.2-sol",
-              runnerUpScore: 1.88,
-              validSamples: 3,
-              totalSamples: 3,
-              ttftMs: 4300,
-              error: null,
-            },
+            probes,
           };
         }
         settings = { ...settings, accountFingerprints: fingerprints };

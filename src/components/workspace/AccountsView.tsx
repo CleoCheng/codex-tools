@@ -42,6 +42,14 @@ export function AccountsView({
     onSwitch: c.onSwitch,
     onDelete: (account) => void c.onDelete(account),
     accountFingerprints: c.settings.accountFingerprints,
+    fingerprintProbeModels: c.settings.fingerprintProbeModels,
+    fingerprintProbeModelOptions: c.fingerprintProbeModelOptions,
+    savingFingerprintModels: c.savingSettings,
+    onUpdateFingerprintProbeModels: (models) =>
+      void c.updateSettings(
+        { fingerprintProbeModels: models },
+        { keepInteractive: true },
+      ),
     probingAccountKeys: c.probingAccountKeys,
     probingAllFingerprints: c.probingAllFingerprints,
     onProbeFingerprints: c.onProbeAccountFingerprints,
@@ -75,6 +83,7 @@ export function AccountsView({
             onSmartSwitch={actions.onSmartSwitch}
             onLaunchCodexApp={() => void c.onLaunchCodexApp()}
             onProbeAllFingerprints={() => void c.onProbeAccountFingerprints()}
+            fingerprintProbeModels={c.settings.fingerprintProbeModels}
             probingAllFingerprints={c.probingAllFingerprints}
             smartSwitching={c.smartSwitching || c.authBusy}
             launchingCodexApp={c.launchingCodexApp}

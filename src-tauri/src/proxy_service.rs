@@ -5618,6 +5618,29 @@ fn strip_dated_snapshot_suffix(model: &str) -> &str {
     model
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) fn codex_client_identity_pair() -> (String, String) {
+    let identity = client_identity::snapshot();
+    (identity.version.clone(), identity.user_agent.clone())
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn discovered_codex_chat_models() -> Vec<String> {
+    discovery::snapshot()
+        .names
+        .iter()
+        .filter(|model| !model_catalog::is_supported_image_model(model))
+        .cloned()
+        .collect()
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn normalize_model_for_fingerprint(model: &str) -> String {
+    let trimmed = model.trim().to_ascii_lowercase();
+    let base = strip_dated_snapshot_suffix(&trimmed);
+    model_catalog::normalize_model_for_client(base)
+}
+
 pub(crate) fn is_upstream_response_model_degraded(
     requested_model: &str,
     response_model: &str,
@@ -5632,13 +5655,10 @@ pub(crate) fn is_upstream_response_model_degraded(
     if req.starts_with("gpt-image-") || req == resp {
         return false;
     }
-    if req == "gpt-6.2-sol" || req == "gpt-6.2-astra" {
-        return resp != req;
-    }
     if req.contains("6.1-sol") || req.contains("gpt-6-astra") {
         return !matches!(
             resp.as_str(),
-            "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6.2-sol" | "gpt-6.2-astra"
+            "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra"
         );
     }
     resp != req
@@ -13457,8 +13477,20 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
             "gpt-6.2-astra",
             "gpt-6.2-astra"
         ));
+        assert!(!is_upstream_response_model_degraded(
+            "gpt-6.3-astra",
+            "gpt-6.3-astra"
+        ));
+        assert!(!is_upstream_response_model_degraded(
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-2026-12-11"
+        ));
         // Downgraded families/tiers MUST trigger mismatch
         assert!(is_upstream_response_model_degraded("gpt-6.2-sol", "gpt-4o"));
+        assert!(is_upstream_response_model_degraded(
+            "gpt-6.3-astra",
+            "gpt-6.2-astra"
+        ));
         assert!(is_upstream_response_model_degraded(
             "gpt-6.2-astra",
             "gpt-5-mini"

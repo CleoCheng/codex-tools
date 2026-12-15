@@ -539,6 +539,9 @@
       "startTime": "Начало дня",
       "endTime": "Окончание дня"
     },
+    "fingerprint": {
+      "modelsLabel": "Модели проверки"
+    },
     "launchCodexAfterSwitch": {
       "label": "Запускать Codex после переключения",
       "description": "Включено по умолчанию. Если выключить, будет только переключение аккаунта.",

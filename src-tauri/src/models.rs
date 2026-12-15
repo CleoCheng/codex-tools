@@ -686,6 +686,30 @@ pub(crate) fn normalize_auto_continue_window_minutes(value: u32) -> u32 {
     value.clamp(1, 24 * 60)
 }
 
+pub(crate) const DEFAULT_FINGERPRINT_PROBE_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-sol"];
+
+pub(crate) fn default_fingerprint_probe_models() -> Vec<String> {
+    DEFAULT_FINGERPRINT_PROBE_MODELS
+        .iter()
+        .map(|model| (*model).to_string())
+        .collect()
+}
+
+pub(crate) fn normalize_fingerprint_probe_models(models: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for raw in models {
+        let model = raw.trim().to_ascii_lowercase();
+        if model.is_empty() || normalized.contains(&model) {
+            continue;
+        }
+        normalized.push(model);
+    }
+    if normalized.is_empty() {
+        return default_fingerprint_probe_models();
+    }
+    normalized
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum EditorAppId {
@@ -795,6 +819,8 @@ pub(crate) struct AppSettings {
     pub(crate) api_proxy_api_key: Option<String>,
     pub(crate) locale: AppLocale,
     pub(crate) skipped_update_version: Option<String>,
+    #[serde(default = "default_fingerprint_probe_models")]
+    pub(crate) fingerprint_probe_models: Vec<String>,
     #[serde(default)]
     pub(crate) account_fingerprints: HashMap<String, AccountFingerprintSummary>,
 }
@@ -846,6 +872,7 @@ impl Default for AppSettings {
             api_proxy_api_key: None,
             locale: AppLocale::default(),
             skipped_update_version: None,
+            fingerprint_probe_models: default_fingerprint_probe_models(),
             account_fingerprints: HashMap::new(),
         }
     }
@@ -893,6 +920,7 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) remote_servers: Option<Vec<RemoteServerConfig>>,
     pub(crate) locale: Option<AppLocale>,
     pub(crate) skipped_update_version: Option<Option<String>>,
+    pub(crate) fingerprint_probe_models: Option<Vec<String>>,
     pub(crate) account_fingerprints: Option<HashMap<String, AccountFingerprintSummary>>,
 }
 
@@ -933,6 +961,8 @@ pub(crate) struct AccountFingerprintSummary {
     pub(crate) checked_at: i64,
     pub(crate) error: Option<String>,
     #[serde(default)]
+    pub(crate) probes: Vec<ModelFingerprintProbe>,
+    #[serde(default)]
     pub(crate) sol: Option<ModelFingerprintProbe>,
     #[serde(default)]
     pub(crate) astra: Option<ModelFingerprintProbe>,
@@ -944,6 +974,27 @@ pub(crate) struct AccountFingerprintSummary {
     pub(crate) recovery_attempts: u32,
     #[serde(default)]
     pub(crate) next_recovery_at: Option<i64>,
+}
+
+impl AccountFingerprintSummary {
+    pub(crate) fn resolved_probes(&self) -> Vec<&ModelFingerprintProbe> {
+        if !self.probes.is_empty() {
+            self.probes.iter().collect()
+        } else {
+            [self.sol.as_ref(), self.astra.as_ref()]
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FingerprintProbeModelOption {
+    pub(crate) id: String,
+    pub(crate) display_name: String,
+    pub(crate) in_detector_bank: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1746,5 +1797,31 @@ mod tests {
         assert!(!changed);
         assert_eq!(accounts.len(), 2);
         assert_ne!(accounts[0].account_key(), accounts[1].account_key());
+    }
+
+    #[test]
+    fn fingerprint_probe_models_default_to_6_3_astra_and_6_2_sol_and_normalize() {
+        assert_eq!(
+            AppSettings::default().fingerprint_probe_models,
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+        let parsed: AppSettings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            parsed.fingerprint_probe_models,
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+        assert_eq!(
+            super::normalize_fingerprint_probe_models(vec![
+                "  GPT-6.3-Astra ".to_string(),
+                "".to_string(),
+                "gpt-6.3-astra".to_string(),
+                "gpt-6.2-astra".to_string(),
+            ]),
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-astra".to_string()]
+        );
+        assert_eq!(
+            super::normalize_fingerprint_probe_models(vec!["  ".to_string()]),
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
     }
 }

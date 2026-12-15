@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { uiCopy } from "../../i18n/uiCopy";
 import { ClassicQuickActions } from "./ClassicQuickActions";
 import { ClassicAccountDetailHeader } from "./ClassicAccountDetailHeader";
@@ -9,12 +10,14 @@ import { ResetCreditsSection } from "../accounts/ResetCreditsSection";
 import { UsageMeter } from "./ClassicUsageMeter";
 import { ClassicAccountTokenCard } from "./ClassicAccountTokenCard";
 import type { ClassicAccountsWorkspace } from "./useClassicAccounts";
-import type { ModelFingerprintProbe } from "../../types/app";
 import {
+  DEFAULT_FINGERPRINT_PROBE_MODELS,
   resolveFingerprintBadgeView,
+  resolveSummaryProbes,
   shortModelTag,
 } from "../accounts/accountCopy";
 import { FingerprintBadge } from "../accounts/FingerprintBadge";
+import { FingerprintModelPicker } from "../settings/FingerprintModelPicker";
 export function ClassicAccountDetail({
   workspace,
 }: {
@@ -36,6 +39,14 @@ export function ClassicAccountDetail({
     tokenUsageByAccount,
     actions,
   } = workspace;
+
+  const [configuringFingerprintModels, setConfiguringFingerprintModels] =
+    useState(false);
+
+  const configuredProbeModels =
+    actions.fingerprintProbeModels && actions.fingerprintProbeModels.length > 0
+      ? actions.fingerprintProbeModels
+      : [...DEFAULT_FINGERPRINT_PROBE_MODELS];
 
   const selectedFingerprint = selectedRow
     ? actions.accountFingerprints?.[selectedRow.account.accountKey]
@@ -126,11 +137,7 @@ export function ClassicAccountDetail({
                             : text.emptyValue)}
                       </dd>
                     </div>
-                    {[selectedFingerprint.sol, selectedFingerprint.astra]
-                      .filter((probe): probe is ModelFingerprintProbe =>
-                        Boolean(probe),
-                      )
-                      .map((probe) => {
+                    {resolveSummaryProbes(selectedFingerprint).map((probe) => {
                         const probeName = `${shortModelTag(probe.targetModel) || probe.targetModel} (${probe.effort})`;
                         const probeDetected = shortModelTag(
                           probe.detectedModel || probe.detectedModelId,
@@ -243,25 +250,53 @@ export function ClassicAccountDetail({
                   )}
                 </>
               ) : (
-                <p className="fingerprintDetailNote">{text.fingerprintEmpty}</p>
+                <p className="fingerprintDetailNote">
+                  {text.fingerprintEmpty(configuredProbeModels)}
+                </p>
               )}
 
-              <button
-                type="button"
-                className="ghost fingerprintDetailProbeButton"
-                disabled={
-                  selectedProbingFingerprint ||
-                  Boolean(actions.probingAllFingerprints) ||
-                  authBusy
-                }
-                onClick={() =>
-                  void actions.onProbeFingerprints?.([selectedRow.account])
-                }
-              >
-                {selectedProbingFingerprint
-                  ? text.fingerprintProbing
-                  : text.fingerprintAction}
-              </button>
+              <div className="fingerprintDetailActions">
+                <button
+                  type="button"
+                  className="ghost fingerprintDetailProbeButton"
+                  disabled={
+                    selectedProbingFingerprint ||
+                    Boolean(actions.probingAllFingerprints) ||
+                    authBusy
+                  }
+                  onClick={() =>
+                    void actions.onProbeFingerprints?.([selectedRow.account])
+                  }
+                >
+                  {selectedProbingFingerprint
+                    ? text.fingerprintProbing
+                    : text.fingerprintAction}
+                </button>
+                {actions.onUpdateFingerprintProbeModels && (
+                  <button
+                    type="button"
+                    className={`ghost fingerprintDetailProbeButton${configuringFingerprintModels ? " isActive" : ""}`}
+                    aria-expanded={configuringFingerprintModels}
+                    onClick={() =>
+                      setConfiguringFingerprintModels((value) => !value)
+                    }
+                  >
+                    {text.fingerprintConfigureModels}
+                  </button>
+                )}
+              </div>
+
+              {configuringFingerprintModels &&
+                actions.onUpdateFingerprintProbeModels && (
+                  <FingerprintModelPicker
+                    compact
+                    selectedModels={configuredProbeModels}
+                    options={actions.fingerprintProbeModelOptions}
+                    disabled={Boolean(actions.savingFingerprintModels)}
+                    locale={locale}
+                    onChange={actions.onUpdateFingerprintProbeModels}
+                  />
+                )}
             </section>
           )}
 

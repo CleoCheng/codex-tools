@@ -780,17 +780,25 @@ async fn probe_account_fingerprints(
     app: AppHandle,
     state: State<'_, AppState>,
     account_ids: Option<Vec<String>>,
+    models: Option<Vec<String>>,
     model: Option<String>,
 ) -> Result<models::ProbeAccountFingerprintsResult, String> {
     let result = fingerprint::probe_account_fingerprints_internal(
         &app,
         state.inner(),
         account_ids,
+        models,
         model,
     )
     .await?;
     let _ = tray::refresh_usage_surfaces_snapshot(&app);
     Ok(result)
+}
+
+#[tauri::command]
+async fn list_fingerprint_probe_model_options(
+) -> Result<Vec<models::FingerprintProbeModelOption>, String> {
+    fingerprint::list_fingerprint_probe_model_options_internal()
 }
 
 #[tauri::command]
@@ -3436,6 +3444,7 @@ pub fn run() {
             update_account_label,
             update_account_api_proxy_enabled,
             probe_account_fingerprints,
+            list_fingerprint_probe_model_options,
             refresh_all_usage,
             get_auto_switch_status,
             warmup_account,

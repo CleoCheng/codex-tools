@@ -1,6 +1,6 @@
 <div align="center">
   <h1>Codex Tools</h1>
-  <p><strong>Codex / Claude 多账号管理、CLI/TUI 切换、用量监控、模型降智哨兵检测与本地 OpenAI/Anthropic 兼容 API 反代工具。</strong></p>
+  <p><strong>Codex / Claude / Antigravity 多账号管理、CLI/TUI 切换、用量监控、模型降智哨兵检测与本地 OpenAI/Anthropic 兼容 API 反代工具。</strong></p>
   <p>
     <a href="https://github.com/CleoCheng/codex-tools/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/CleoCheng/codex-tools?label=release"></a>
     <a href="https://github.com/CleoCheng/codex-tools/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -15,15 +15,15 @@ Codex Tools 面向同时使用多个 Codex / Claude 账号的桌面与本地开�
 ## 核心特性
 
 - **模型降智指纹检测与自愈反代（增强）**：
-  - 支持对 `gpt-6.2-sol` / `gpt-6.2-astra` (`xhigh`) 执行双模型指纹探针，并在账号列表与详情页展示实测指纹、置信度与 TTFT。
+  - 内置最新 83 模型指纹库（含 `gpt-6.3-astra`），支持在设置页与账号详情中自由配置需要检测的模型列表（默认 `gpt-6.3-astra` / `gpt-6.2-sol`，`xhigh`），并支持自定义模型 ID，在账号列表与详情页展示实测指纹、置信度与 TTFT。
   - 反代运行期内置被动哨兵：流式/WebSocket 响应首包通过 SSE `response.model` 预检识别降级模型；非流式与 `/v1/responses/compact` 支持同步复检确认。确认降智后自动停用异常账号、跳过当次统计并将触发请求无缝重放至其他健康替代账号。
   - 依据官方 `5h` / `7d` 限流窗口与指数退避（`1h -> 2h -> 4h -> 8h -> 12h`）调度周期恢复探针，避免在临近限额时无效探测，指纹恢复正常后自动重新加入反代池。
 - **Windows 稳定性与自动换号续跑（增强）**：
   - 严格的 Codex 进程树/Job 边界保护，仅停止已核验的 Codex 桌面与原生组件进程，不误杀外部编辑器或独立 CLI 会话。
   - 额度耗尽时自动过滤授权异常账号（`401` / `token_revoked` 等）与不可用窗口，完成切号重启并安全定位恢复会话。
   - 清晰的完整重置日期格式（跨午夜不再歧义省略日期）。
-- **多账号管理与用量统计**：OAuth 导入、JSON 批量导入/导出、`5h` / `1week` 额度窗口监控、账号优先级排序、账号预热、重置卡及按会话归属的本地 Token / TPS 统计。
-- **本地 API 反代与公网隧道**：提供 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`、`/v1/responses/compact`、`/v1/images/*` 及 WebSocket 代理，支持优先级/平均/逐个策略、Codex App/CLI 一键绑定及 `cloudflared` 公网访问。
+- **多账号管理与用量统计**：支持 Codex / Claude / Antigravity 多账号管理，提供 OAuth 导入、JSON 批量导入/导出、`5h` / `1week` 额度窗口监控、账号优先级排序、账号预热、重置卡及按会话归属的本地 Token / TPS 统计。
+- **本地 API 反代与公网隧道**：支持 `gpt-6.3-astra` 等动态发现的 Codex 模型与 Antigravity 代理模型，提供 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`、`/v1/responses/compact`、`/v1/images/*` 及 WebSocket 代理，支持优先级/平均/逐个策略、Codex App/CLI 一键绑定及 `cloudflared` 公网访问。
 - **桌面能力**：macOS 状态栏额度展示、Windows 任务栏与托盘额度组件、多语言界面与编辑器联动。
 
 ## 安装与使用
@@ -85,7 +85,7 @@ docs/                    技术使用文档与维护记录
 
 ## 致谢与原作者声明 / Attribution
 
-本项目基于原作者 **[170-carry](https://github.com/170-carry)** 开源的 **[170-carry/codex-tools](https://github.com/170-carry/codex-tools)**（MIT License，基线版本 `v3.2.1`）进行衍生开发与长期定制增强。感谢原作者及其贡献者提供的基础架构、反代协议转换及界面设计。
+本项目基于原作者 **[170-carry](https://github.com/170-carry)** 开源的 **[170-carry/codex-tools](https://github.com/170-carry/codex-tools)**（MIT License，已同步至 `v3.3.2`）进行衍生开发与长期定制增强。感谢原作者及其贡献者提供的基础架构、反代协议转换及界面设计。
 
 - 原项目地址：<https://github.com/170-carry/codex-tools>
 - 本仓库地址：<https://github.com/CleoCheng/codex-tools>

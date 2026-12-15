@@ -4,9 +4,45 @@ import {
 } from "../../utils/dateFormatting.ts";
 import type {
   AccountFingerprintSummary,
+  FingerprintProbeModelOption,
   ModelFingerprintProbe,
 } from "../../types/app";
 import type { AccountStatus, UiCopy } from "./types";
+
+export const DEFAULT_FINGERPRINT_PROBE_MODELS: readonly string[] = [
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+];
+
+export const FALLBACK_FINGERPRINT_PROBE_MODEL_OPTIONS: readonly FingerprintProbeModelOption[] =
+  [
+    { id: "gpt-6.3-astra", displayName: "gpt-6.3-astra", inDetectorBank: true },
+    { id: "gpt-6.2-sol", displayName: "gpt-6.2-sol", inDetectorBank: true },
+    { id: "gpt-6.2-astra", displayName: "gpt-6.2-astra", inDetectorBank: true },
+    { id: "gpt-6-astra", displayName: "gpt-6-astra", inDetectorBank: true },
+    { id: "gpt-6.1-sol", displayName: "gpt-6.1-sol", inDetectorBank: true },
+    { id: "gpt-6.1-terra", displayName: "gpt-6.1-terra", inDetectorBank: true },
+    { id: "gpt-6-sol", displayName: "gpt-6-sol", inDetectorBank: true },
+    { id: "gpt-6-luna", displayName: "gpt-6-luna", inDetectorBank: true },
+    { id: "gpt-5.6-sol", displayName: "gpt-5.6-sol", inDetectorBank: true },
+    { id: "gpt-5.6-terra", displayName: "gpt-5.6-terra", inDetectorBank: true },
+    { id: "gpt-5.6-luna", displayName: "gpt-5.6-luna", inDetectorBank: true },
+    { id: "gpt-5.5", displayName: "gpt-5.5", inDetectorBank: true },
+    { id: "gpt-5.4", displayName: "gpt-5.4", inDetectorBank: true },
+    { id: "gpt-4o", displayName: "gpt-4o", inDetectorBank: true },
+  ];
+
+export function resolveSummaryProbes(
+  fingerprint: AccountFingerprintSummary | null | undefined,
+): ModelFingerprintProbe[] {
+  if (!fingerprint) return [];
+  if (fingerprint.probes && fingerprint.probes.length > 0) {
+    return fingerprint.probes;
+  }
+  return [fingerprint.sol, fingerprint.astra].filter(
+    (item): item is ModelFingerprintProbe => Boolean(item),
+  );
+}
 
 export function getUiCopy(locale: string): UiCopy {
   if (locale === "zh-CN") {
@@ -74,8 +110,13 @@ export function getUiCopy(locale: string): UiCopy {
       fingerprintTtft: "首字延迟",
       fingerprintCheckedAt: "检测时间",
       fingerprintCheckedPrefix: "测于",
-      fingerprintEmpty:
-        "尚未进行模型指纹检测，点击下方按钮检测 gpt-6.2-sol 与 gpt-6.2-astra (xhigh) 是否被降智。",
+      fingerprintEmpty: (models) =>
+        `尚未检测：${models.map((m) => shortModelTag(m) || m).join(" / ")} (xhigh)`,
+      fingerprintConfigureModels: "配置模型",
+      fingerprintCustomModelPlaceholder: "自定义模型 ID",
+      fingerprintAddModel: "添加",
+      fingerprintResetDefault: "恢复默认",
+      fingerprintNotInBank: "未内置",
       fingerprintNextRecovery: "下次恢复探针",
       fingerprintAutoDisabledHint:
         "检测到降智后已自动关闭启用状态，自动切换与反代均会跳过该账号。",
@@ -147,8 +188,13 @@ export function getUiCopy(locale: string): UiCopy {
     fingerprintTtft: "TTFT",
     fingerprintCheckedAt: "Checked at",
     fingerprintCheckedPrefix: "Checked",
-    fingerprintEmpty:
-      "Not probed yet. Run a fingerprint check for gpt-6.2-sol and gpt-6.2-astra (xhigh).",
+    fingerprintEmpty: (models) =>
+      `Not probed yet: ${models.map((m) => shortModelTag(m) || m).join(" / ")} (xhigh)`,
+    fingerprintConfigureModels: "Models",
+    fingerprintCustomModelPlaceholder: "Custom model ID",
+    fingerprintAddModel: "Add",
+    fingerprintResetDefault: "Reset",
+    fingerprintNotInBank: "No bank",
     fingerprintNextRecovery: "Next recovery probe",
     fingerprintAutoDisabledHint:
       "Degraded accounts are automatically disabled and skipped by auto-switch and the API proxy.",
@@ -193,7 +239,7 @@ export type FingerprintBadgeView =
     }
   | {
       kind: "twoLine";
-      lines: [FingerprintBadgeLine, FingerprintBadgeLine];
+      lines: FingerprintBadgeLine[];
       checkedAtText: string | null;
       buttonTone: FingerprintBadgeTone;
     };
@@ -206,8 +252,12 @@ export function shortModelTag(model: string | null | undefined): string {
   if (lower === "gpt-6-astra/6.1-sol" || lower === "6-astra/6.1-sol") {
     return "6.1sol";
   }
-  if (lower === "6.2sol/6.2astra" || lower === "gpt-6.2-sol/gpt-6.2-astra") {
-    return "6.2sol / 6.2astra";
+  if (trimmed.includes("/")) {
+    return trimmed
+      .split("/")
+      .map((part) => shortModelTag(part))
+      .filter(Boolean)
+      .join(" / ");
   }
   return trimmed
     .replace(/^gpt-/i, "")
@@ -301,48 +351,55 @@ export function resolveFingerprintBadgeView(
   }
 
   const checkedAtText = formatBadgeCheckedAt(fingerprint, text);
-  const solProbe = fingerprint.sol ?? null;
-  const astraProbe = fingerprint.astra ?? null;
-  if (solProbe || astraProbe) {
-    const solLine = resolveProbeLine(solProbe, "6.2sol", text);
-    const astraLine = resolveProbeLine(astraProbe, "6.2astra", text);
+  const probes = resolveSummaryProbes(fingerprint);
+  if (probes.length === 1) {
+    const line = resolveProbeLine(probes[0], probes[0].targetModel, text);
+    return {
+      kind: "single",
+      tone: line.tone,
+      text: line.text,
+      checkedAtText,
+      buttonTone: line.tone,
+    };
+  }
+  if (probes.length >= 2) {
+    const resolvedLines = probes.map((probe) =>
+      resolveProbeLine(probe, probe.targetModel, text),
+    );
+    const firstTag = resolvedLines[0].detectedTag;
     if (
-      solLine.degraded &&
-      astraLine.degraded &&
-      solLine.detectedTag &&
-      astraLine.detectedTag &&
-      solLine.detectedTag.toLowerCase() === astraLine.detectedTag.toLowerCase()
+      firstTag &&
+      resolvedLines.every(
+        (line) =>
+          line.degraded &&
+          line.detectedTag &&
+          line.detectedTag.toLowerCase() === firstTag.toLowerCase(),
+      )
     ) {
       return {
         kind: "combined",
         tone: "isDegraded",
-        text: `${solLine.probeLabel}、${astraLine.probeLabel}->${solLine.detectedTag}`,
+        text: `${resolvedLines.map((line) => line.probeLabel).join("、")}->${firstTag}`,
         checkedAtText,
         buttonTone: "isDegraded",
       };
     }
-    const buttonTone: FingerprintBadgeTone =
-      solLine.tone === "isNormal" && astraLine.tone === "isNormal"
-        ? "isNormal"
-        : solLine.tone === "isDegraded" || astraLine.tone === "isDegraded"
-          ? "isDegraded"
-          : solLine.tone === "isError" || astraLine.tone === "isError"
-            ? "isError"
-            : "isUntested";
+    const buttonTone: FingerprintBadgeTone = resolvedLines.every(
+      (line) => line.tone === "isNormal",
+    )
+      ? "isNormal"
+      : resolvedLines.some((line) => line.tone === "isDegraded")
+        ? "isDegraded"
+        : resolvedLines.some((line) => line.tone === "isError")
+          ? "isError"
+          : "isUntested";
     return {
       kind: "twoLine",
-      lines: [
-        {
-          probeLabel: solLine.probeLabel,
-          text: solLine.text,
-          tone: solLine.tone,
-        },
-        {
-          probeLabel: astraLine.probeLabel,
-          text: astraLine.text,
-          tone: astraLine.tone,
-        },
-      ],
+      lines: resolvedLines.map(({ probeLabel, text: lineText, tone }) => ({
+        probeLabel,
+        text: lineText,
+        tone,
+      })),
       checkedAtText,
       buttonTone,
     };
@@ -411,9 +468,7 @@ export function formatFingerprintTooltip(
     fingerprint.autoDisabledByFingerprint && fingerprint.nextRecoveryAt != null
       ? `${text.fingerprintNextRecovery}: ${formatFullDate(fingerprint.nextRecoveryAt, locale, text.emptyValue)}`
       : null;
-  const probes = [fingerprint.sol, fingerprint.astra].filter(
-    (item): item is ModelFingerprintProbe => Boolean(item),
-  );
+  const probes = resolveSummaryProbes(fingerprint);
   if (probes.length > 0) {
     const lines = probes.map((probe) => {
       const label = `${shortModelTag(probe.targetModel) || probe.targetModel} (${probe.effort})`;

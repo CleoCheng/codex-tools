@@ -978,9 +978,22 @@ button.accountFingerprintBadge.isDegraded:hover:not(:disabled) {
   color: color-mix(in srgb, var(--danger) 82%, var(--ink) 18%);
 }
 
+.fingerprintDetailActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .fingerprintDetailProbeButton {
   justify-self: start;
   min-height: 32px;
   padding: 0 12px;
   font-size: 0.76rem;
+}
+
+.fingerprintDetailProbeButton.isActive {
+  border-color: color-mix(in srgb, var(--brand) 48%, var(--line) 52%);
+  color: var(--brand-strong);
+  background: color-mix(in srgb, var(--brand-soft) 36%, var(--card) 64%);
 }
