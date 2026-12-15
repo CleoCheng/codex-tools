@@ -42,6 +42,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   accountFingerprints: {},
   locale: "zh-CN",
   skippedUpdateVersion: null,
+  autoSilentUpdate: true,
 };
 export const DEFAULT_API_PROXY_STATUS: ApiProxyStatus = {
   running: false,

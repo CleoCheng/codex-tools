@@ -657,6 +657,9 @@
     },
     "projectInfo": {
       "versionLabel": "현재 버전",
+      "autoSilentUpdateLabel": "자동 무음 업데이트",
+      "autoSilentUpdateCheckedText": "켜짐",
+      "autoSilentUpdateUncheckedText": "꺼짐",
       "repositoryLabel": "GitHub 저장소",
       "releasesLabel": "릴리스 및 변경 로그",
       "openRepository": "저장소 열기",

@@ -205,6 +205,9 @@ pub(crate) async fn update_app_settings_internal(
         if let Some(value) = patch.skipped_update_version {
             store.settings.skipped_update_version = value;
         }
+        if let Some(value) = patch.auto_silent_update {
+            store.settings.auto_silent_update = value;
+        }
         if let Some(value) = patch.fingerprint_probe_models {
             store.settings.fingerprint_probe_models = normalize_fingerprint_probe_models(value);
         }

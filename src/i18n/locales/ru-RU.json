@@ -657,6 +657,9 @@
     },
     "projectInfo": {
       "versionLabel": "Текущая версия",
+      "autoSilentUpdateLabel": "Тихое автообновление",
+      "autoSilentUpdateCheckedText": "Вкл",
+      "autoSilentUpdateUncheckedText": "Выкл",
       "repositoryLabel": "GitHub-репозиторий",
       "releasesLabel": "Релизы и журнал изменений",
       "openRepository": "Открыть репозиторий",

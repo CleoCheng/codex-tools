@@ -657,6 +657,9 @@
     },
     "projectInfo": {
       "versionLabel": "Current version",
+      "autoSilentUpdateLabel": "Silent auto-update",
+      "autoSilentUpdateCheckedText": "On",
+      "autoSilentUpdateUncheckedText": "Off",
       "repositoryLabel": "GitHub repository",
       "releasesLabel": "Releases & changelog",
       "openRepository": "Open repository",

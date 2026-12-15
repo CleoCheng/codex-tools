@@ -657,6 +657,9 @@
     },
     "projectInfo": {
       "versionLabel": "版本",
+      "autoSilentUpdateLabel": "静默升级",
+      "autoSilentUpdateCheckedText": "已开启",
+      "autoSilentUpdateUncheckedText": "已关闭",
       "repositoryLabel": "GitHub 仓库",
       "releasesLabel": "版本发布与日志",
       "openRepository": "打开仓库",

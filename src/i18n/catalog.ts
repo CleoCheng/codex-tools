@@ -686,6 +686,9 @@ export type MessageCatalog = {
     };
     projectInfo: {
       versionLabel: string;
+      autoSilentUpdateLabel: string;
+      autoSilentUpdateCheckedText: string;
+      autoSilentUpdateUncheckedText: string;
       repositoryLabel: string;
       releasesLabel: string;
       openRepository: string;

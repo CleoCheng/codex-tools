@@ -657,6 +657,9 @@
     },
     "projectInfo": {
       "versionLabel": "現在のバージョン",
+      "autoSilentUpdateLabel": "サイレント自動更新",
+      "autoSilentUpdateCheckedText": "オン",
+      "autoSilentUpdateUncheckedText": "オフ",
       "repositoryLabel": "GitHub リポジトリ",
       "releasesLabel": "リリースと変更履歴",
       "openRepository": "リポジトリを開く",

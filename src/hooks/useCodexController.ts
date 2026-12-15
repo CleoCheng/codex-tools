@@ -131,6 +131,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   accountFingerprints: {},
   locale: DEFAULT_LOCALE,
   skippedUpdateVersion: null,
+  autoSilentUpdate: true,
 };
 const DEFAULT_API_PROXY_STATUS: ApiProxyStatus = {
   running: false,
@@ -1082,11 +1083,17 @@ export function useCodexController(
   }, [notice]);
 
   const installPendingUpdate = useCallback(
-    async (knownUpdate?: NonNullable<Awaited<ReturnType<typeof check>>>) => {
+    async (
+      knownUpdate?: NonNullable<Awaited<ReturnType<typeof check>>>,
+      options?: { silent?: boolean },
+    ) => {
+      const silent = Boolean(options?.silent);
       if (CUSTOM_BUILD) {
-        setPendingUpdate(null);
-        setUpdateDialogOpen(false);
-        setNotice({ type: "info", message: copy.notices.customBuildUpdate });
+        if (!silent) {
+          setPendingUpdate(null);
+          setUpdateDialogOpen(false);
+          setNotice({ type: "info", message: copy.notices.customBuildUpdate });
+        }
         return;
       }
       if (installingUpdateRef.current) {
@@ -1100,20 +1107,28 @@ export function useCodexController(
         return;
       }
 
+      installingUpdateRef.current = true;
       setInstallingUpdate(true);
-      setUpdateProgress(copy.notices.preparingUpdateDownload);
+      if (!silent) {
+        setUpdateProgress(copy.notices.preparingUpdateDownload);
+      }
       try {
         const update = knownUpdate ?? (await check());
         if (!update) {
           setPendingUpdate(null);
           setUpdateDialogOpen(false);
-          setNotice({ type: "ok", message: copy.notices.alreadyLatest });
+          if (!silent) {
+            setNotice({ type: "ok", message: copy.notices.alreadyLatest });
+          }
           return;
         }
 
         let totalBytes = 0;
         let downloadedBytes = 0;
         await update.downloadAndInstall((event) => {
+          if (silent) {
+            return;
+          }
           if (event.event === "Started") {
             totalBytes = event.data.contentLength ?? 0;
             downloadedBytes = 0;
@@ -1136,17 +1151,22 @@ export function useCodexController(
           }
         });
 
-        setUpdateProgress(copy.notices.updateInstalling);
+        if (!silent) {
+          setUpdateProgress(copy.notices.updateInstalling);
+        }
         await relaunch();
       } catch (error) {
-        setNotice({
-          type: "error",
-          message: copy.notices.updateInstallFailed(
-            localizeError(String(error)),
-          ),
-        });
-        setUpdateProgress(null);
+        if (!silent) {
+          setNotice({
+            type: "error",
+            message: copy.notices.updateInstallFailed(
+              localizeError(String(error)),
+            ),
+          });
+          setUpdateProgress(null);
+        }
       } finally {
+        installingUpdateRef.current = false;
         setInstallingUpdate(false);
       }
     },
@@ -1161,6 +1181,9 @@ export function useCodexController(
         }
         return;
       }
+      if (installingUpdateRef.current) {
+        return;
+      }
       if (!quiet) {
         setCheckingUpdate(true);
       }
@@ -1171,6 +1194,11 @@ export function useCodexController(
             quiet &&
             settingsRef.current.skippedUpdateVersion === update.version
           ) {
+            return;
+          }
+
+          if (quiet && settingsRef.current.autoSilentUpdate) {
+            void installPendingUpdate(update, { silent: true });
             return;
           }
 
@@ -1214,7 +1242,7 @@ export function useCodexController(
         }
       }
     },
-    [copy.notices, localizeError],
+    [copy.notices, installPendingUpdate, localizeError],
   );
 
   const openManualDownloadPage = useCallback(async () => {
@@ -1489,7 +1517,7 @@ export function useCodexController(
   }, [codexActive, initializeCodexUsage, settingsLoaded, recoveryRequired, refreshTokenUsage, refreshUsage]);
 
   useEffect(() => {
-    if (!mainWindowVisible) {
+    if (!settingsLoaded) {
       return;
     }
 
@@ -1502,7 +1530,7 @@ export function useCodexController(
     };
   }, [
     checkForAppUpdate,
-    mainWindowVisible,
+    settingsLoaded,
   ]);
 
   useEffect(() => {

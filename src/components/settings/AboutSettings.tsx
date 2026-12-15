@@ -1,4 +1,5 @@
 import { getWorkspaceCopy } from "../../i18n/workspaceCopy";
+import { SwitchField } from "../SwitchField";
 import {
   PROJECT_CHANGELOG_URL,
   PROJECT_ISSUES_URL,
@@ -12,6 +13,9 @@ export function AboutSettings({ workspace }: { workspace: SettingsWorkspace }) {
   const {
     developerContent,
     locale,
+    settings,
+    savingSettings,
+    onUpdateSettings,
     checkingUpdate,
     onCheckUpdate,
     onOpenExternalUrl,
@@ -37,6 +41,15 @@ export function AboutSettings({ workspace }: { workspace: SettingsWorkspace }) {
           </button>
         </div>
       </div>
+
+      <SwitchField
+        checked={settings.autoSilentUpdate}
+        onChange={(checked) => onUpdateSettings({ autoSilentUpdate: checked })}
+        label={copy.settings.projectInfo.autoSilentUpdateLabel}
+        checkedText={copy.settings.projectInfo.autoSilentUpdateCheckedText}
+        uncheckedText={copy.settings.projectInfo.autoSilentUpdateUncheckedText}
+        disabled={savingSettings}
+      />
 
       <div className="settingRow">
         <a

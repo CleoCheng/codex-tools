@@ -686,6 +686,10 @@ pub(crate) fn normalize_auto_continue_window_minutes(value: u32) -> u32 {
     value.clamp(1, 24 * 60)
 }
 
+fn default_auto_silent_update() -> bool {
+    true
+}
+
 pub(crate) const DEFAULT_FINGERPRINT_PROBE_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-sol"];
 
 pub(crate) fn default_fingerprint_probe_models() -> Vec<String> {
@@ -819,6 +823,8 @@ pub(crate) struct AppSettings {
     pub(crate) api_proxy_api_key: Option<String>,
     pub(crate) locale: AppLocale,
     pub(crate) skipped_update_version: Option<String>,
+    #[serde(default = "default_auto_silent_update")]
+    pub(crate) auto_silent_update: bool,
     #[serde(default = "default_fingerprint_probe_models")]
     pub(crate) fingerprint_probe_models: Vec<String>,
     #[serde(default)]
@@ -872,6 +878,7 @@ impl Default for AppSettings {
             api_proxy_api_key: None,
             locale: AppLocale::default(),
             skipped_update_version: None,
+            auto_silent_update: default_auto_silent_update(),
             fingerprint_probe_models: default_fingerprint_probe_models(),
             account_fingerprints: HashMap::new(),
         }
@@ -920,6 +927,7 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) remote_servers: Option<Vec<RemoteServerConfig>>,
     pub(crate) locale: Option<AppLocale>,
     pub(crate) skipped_update_version: Option<Option<String>>,
+    pub(crate) auto_silent_update: Option<bool>,
     pub(crate) fingerprint_probe_models: Option<Vec<String>>,
     pub(crate) account_fingerprints: Option<HashMap<String, AccountFingerprintSummary>>,
 }
@@ -1823,5 +1831,12 @@ mod tests {
             super::normalize_fingerprint_probe_models(vec!["  ".to_string()]),
             vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
         );
+        assert!(AppSettings::default().auto_silent_update);
+        assert!(parsed.auto_silent_update);
+        let patch: AppSettingsPatch = serde_json::from_value(json!({
+            "autoSilentUpdate": false
+        }))
+        .unwrap();
+        assert_eq!(patch.auto_silent_update, Some(false));
     }
 }

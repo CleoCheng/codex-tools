@@ -56,15 +56,15 @@ jobs:
         include:
           - runner: "macos-latest"
             targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-            args: "--target aarch64-apple-darwin --bundles dmg --no-sign"
+            args: "--target aarch64-apple-darwin"
             bundle_nickname: "macOS Apple Silicon"
           - runner: "macos-latest"
             targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-            args: "--target x86_64-apple-darwin --bundles dmg --no-sign"
+            args: "--target x86_64-apple-darwin"
             bundle_nickname: "macOS Intel"
           - runner: "windows-latest"
             targets: "x86_64-pc-windows-msvc"
-            args: "--bundles nsis --no-sign"
+            args: "--bundles nsis"
             bundle_nickname: "Windows"
     runs-on: ${{ matrix.runner }}
 
@@ -100,6 +100,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
           releaseCommitish: ${{ github.sha }}

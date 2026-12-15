@@ -190,7 +190,8 @@ check(
   "Settings default to original expanded groups",
   classicSettings.includes("classicSettingsPage") &&
     !classicSettings.includes('role="tabpanel"') &&
-    occurrences(classicSettings, 'class="uiSection classicSettingsGroup"') === 5,
+    occurrences(classicSettings, 'class="uiSection classicSettingsGroup"') === 6 &&
+    classicSettings.includes("静默升级"),
 );
 check(
   "Settings no longer expose layout selection",

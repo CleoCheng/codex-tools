@@ -526,6 +526,7 @@ export type AppSettings = {
   accountFingerprints: Record<string, AccountFingerprintSummary>;
   locale: AppLocale;
   skippedUpdateVersion: string | null;
+  autoSilentUpdate: boolean;
 };
 
 export type ModelFingerprintProbe = {

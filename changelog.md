@@ -9,12 +9,14 @@
 1. Sync upstream `170-carry/codex-tools` up to `v3.3.2` (live Codex model discovery, `gpt-6.3-astra` support, dynamic stable Codex client version/header refresh, upstream HTTP connection recovery, Windows taskbar embedded quota widget, API/Relay token usage statistics fix, and Antigravity multi-account & proxy integration), excluding upstream's silent startup GitHub star module.
 2. Update the embedded model fingerprint detector bank to the 2026-12-14 release (83 models including `gpt-6.3-astra`) and sync sample truncation (`requestedNumbers`) from `Ikaleio/dubias`.
 3. Make model fingerprint probe targets configurable (`fingerprintProbeModels`, defaulting to `gpt-6.3-astra` & `gpt-6.2-sol`) in both Settings and Account Detail, supporting single/multi-model selection and custom model IDs.
+4. Enable signed GitHub Releases in-app auto-updating (`latest.json`) and add a **Silent auto-update** toggle (enabled by default) in Settings to silently download, install, and restart when new versions are released.
 
 #### 中文
 
 1. 同步合并原仓库 `170-carry/codex-tools` 至 `v3.3.2`（在线 Codex 模型目录发现、`gpt-6.3-astra` 支持、稳定版 Codex 客户端版本头动态刷新、上游连接异常重连、Windows 任务栏嵌入式额度组件、API/中转账号 Token 统计修复及 Antigravity 多账号与反代接入），剔除原仓库启动自动给 GitHub 点 Star 的静默逻辑。
 2. 更新内置模型指纹检测库至 2026-12-14 版本（83 模型，新增 `gpt-6.3-astra`）并同步 `Ikaleio/dubias` 的样本截断评分逻辑。
 3. 将模型指纹检测目标改为可配置项（`fingerprintProbeModels`，默认 `gpt-6.3-astra` 与 `gpt-6.2-sol`），支持在设置页与账号详情页直接勾选预设模型或添加自定义模型 ID，单模型/多模型徽章与恢复/哨兵探针均按配置动态执行。
+4. 启用基于签名 GitHub Release（`latest.json`）的应用内自动更新，并在设置页新增「静默升级」开关（默认开启），检测到新版本后自动后台静默下载、覆盖安装并重启。
 
 - v3.2.2
 
