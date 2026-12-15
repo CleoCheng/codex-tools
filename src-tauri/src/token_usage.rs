@@ -434,12 +434,12 @@ fn build_codex_token_usage_snapshot(
                 .or_insert_with(|| CodexAccountTokenUsage::new(account_id.clone()))
         });
         for event in &delta_result.events {
-            // 历史日志里可能出现“先用自定义 provider、后切回 openai”的会话，
-            // 按事件级 provider 过滤，避免把中转消耗算进 ChatGPT 额度。
+            // 历史日志里可能出现“先用第三方自定义 provider、后切回 openai”的会话，
+            // 按事件级 provider 过滤掉非托管自定义 provider，保留 openai 与 Codex Tools 托管的中转 provider。
             if event
                 .provider
                 .as_deref()
-                .is_some_and(|provider| provider != "openai")
+                .is_some_and(|provider| !is_tracked_token_provider(provider))
             {
                 continue;
             }
@@ -475,6 +475,12 @@ fn build_codex_token_usage_snapshot(
 
     snapshot.accounts = finish_accounts(accounts);
     snapshot
+}
+
+fn is_tracked_token_provider(provider: &str) -> bool {
+    provider == "openai"
+        || provider == "codex_tools_relay"
+        || provider.starts_with("codex_tools_relay_")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
