@@ -25,3 +25,15 @@ the upstream account's model entitlements.
 GPT-6.1 Terra metadata was added from the same upstream path, Git blob
 `489ebe3f2483348641a16160ce8491dd077eabca`, retrieved on 2026-11-07.
 Existing models retain their previously verified metadata.
+
+GPT-6.2 Sol and Astra are bundled from upstream blob
+`56e0f43cb66259e3b8d5a59d8ff12f41e1c8be06`. The proxy refreshes the public
+OpenAI Codex catalog at startup and hourly, retaining the last successful copy offline.
+
+GPT-6.3 Astra uses the metadata from Codex `rust-v0.177.4`, upstream blob
+`4a770ec93bc3850a64b7335cd47bcae47e129a5e`.
+
+At startup and hourly, the proxy checks the stable `@openai/codex` version
+on npm alongside the model catalog. The two caches update independently.
+New requests use the latest stable version seen or the bundled version,
+whichever is newer. This updates proxy headers only.

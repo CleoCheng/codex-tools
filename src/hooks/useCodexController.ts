@@ -139,6 +139,8 @@ const DEFAULT_API_PROXY_STATUS: ApiProxyStatus = {
   activeAccountKey: null,
   activeAccountId: null,
   activeAccountLabel: null,
+  agyInstalled: false,
+  agyBaseUrl: null,
   lastError: null,
 };
 const DEFAULT_CLOUDFLARED_STATUS: CloudflaredStatus = {
@@ -248,6 +250,7 @@ function buildRemoteProxyFallback(
 
 export function useCodexController(
   activeTab: "accounts" | "analytics" | "proxy" | "settings",
+  codexActive = true,
 ) {
   const { copy, locale } = useI18n();
   const loadedLocaleRef = useRef(locale);
@@ -377,6 +380,7 @@ export function useCodexController(
   const [switchLocalProjects] = useState(createLocalProjectSwitchFlow);
   const [recoverLocalProjects] = useState(createLocalProjectRecoveryFlow);
   const [initializeBackground] = useState(createDeferredInitialization);
+  const [initializeCodexUsage] = useState(createDeferredInitialization);
   const { pending: localProjectMergeRequest, request: requestLocalProjectMerge, answer: answerLocalProjectMerge } = useConfirmation<LocalProjectMergeRequest>();
   const { pending: localProjectRecoveryConfirmation, request: requestLocalProjectRecovery, answer: answerLocalProjectRecovery } = useConfirmation<boolean>();
   useEffect(() => {
@@ -669,6 +673,12 @@ export function useCodexController(
       setApiProxySupportedModels([]);
     }
   }, []);
+
+  useEffect(() => {
+    if (!settingsLoaded || recoveryRequired) return;
+    const timer = window.setInterval(() => void loadApiProxySupportedModels(), 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [loadApiProxySupportedModels, settingsLoaded, recoveryRequired]);
 
   const loadApiProxyUsageStats = useCallback(
     async (range: ApiProxyUsageRange, options?: { silent?: boolean }) => {
@@ -1435,8 +1445,6 @@ export function useCodexController(
       loadApiProxyKeys,
       loadApiProxyStatus,
       loadCloudflaredStatus,
-      () => refreshUsage(true, true, true, "startup"),
-      () => refreshTokenUsage(true),
       () => checkForAppUpdate(true),
     ]);
   }, [
@@ -1448,9 +1456,14 @@ export function useCodexController(
     loadApiProxySupportedModels,
     loadApiProxyStatus,
     loadCloudflaredStatus,
-    refreshTokenUsage,
-    refreshUsage,
   ]);
+
+  useEffect(() => {
+    void initializeCodexUsage({ settingsLoaded: settingsLoaded && codexActive, recoveryRequired }, [
+      () => refreshUsage(true, true, true, "startup"),
+      () => refreshTokenUsage(true),
+    ]);
+  }, [codexActive, initializeCodexUsage, settingsLoaded, recoveryRequired, refreshTokenUsage, refreshUsage]);
 
   useEffect(() => {
     if (!mainWindowVisible) {

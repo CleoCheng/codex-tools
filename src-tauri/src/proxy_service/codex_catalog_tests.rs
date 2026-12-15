@@ -11,9 +11,27 @@ fn slugs(catalog: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn proxy_client_meets_bundled_model_version_requirements() {
+    use super::super::client_identity::BUNDLED_VERSION;
+    use semver::Version;
+
+    let client = Version::parse(BUNDLED_VERSION).unwrap();
+    let catalog = catalog_for_key(&AppSettings::default(), &ApiProxyKey::default(), false);
+    for model in catalog["models"].as_array().unwrap() {
+        let minimum = model["minimal_client_version"].as_str().unwrap();
+        assert!(
+            client >= Version::parse(minimum).unwrap(),
+            "{} requires {minimum}",
+            model["slug"]
+        );
+    }
+}
+
+#[test]
 fn native_catalog_exposes_sol_6_1_with_full_agent_metadata() {
-    let catalog = catalog_for_key(&AppSettings::default(), &ApiProxyKey::default());
-    assert_eq!(slugs(&catalog).len(), 9);
+    let catalog = catalog_for_key(&AppSettings::default(), &ApiProxyKey::default(), false);
+    assert_eq!(slugs(&catalog).len(), 12);
+    assert!(slugs(&catalog).contains(&"gpt-6.3-astra"));
     assert!(!slugs(&catalog).contains(&"gpt-image-2"));
     let model = catalog["models"]
         .as_array()
@@ -47,20 +65,23 @@ fn native_catalog_intersects_switches_and_key_whitelist() {
         ..AppSettings::default()
     };
     assert_eq!(
-        slugs(&catalog_for_key(&settings, &key)),
+        slugs(&catalog_for_key(&settings, &key, false)),
         vec!["gpt-6.1-sol"]
     );
     let settings = AppSettings {
         api_proxy_disabled_models: vec!["gpt6.1-sol".into()],
         ..AppSettings::default()
     };
-    assert_eq!(slugs(&catalog_for_key(&settings, &key)), vec!["gpt-6-sol"]);
+    assert_eq!(
+        slugs(&catalog_for_key(&settings, &key, false)),
+        vec!["gpt-6-sol"]
+    );
     let old_key = ApiProxyKey {
         allowed_models: vec!["gpt-6-sol".into()],
         ..ApiProxyKey::default()
     };
     assert_eq!(
-        slugs(&catalog_for_key(&AppSettings::default(), &old_key)),
+        slugs(&catalog_for_key(&AppSettings::default(), &old_key, false)),
         vec!["gpt-6-sol"]
     );
 }
@@ -74,7 +95,7 @@ fn disabled_key_and_image_only_key_have_no_native_models() {
             .collect(),
         ..AppSettings::default()
     };
-    assert!(slugs(&catalog_for_key(&disabled, &ApiProxyKey::default())).is_empty());
+    assert!(slugs(&catalog_for_key(&disabled, &ApiProxyKey::default(), false)).is_empty());
     for key in [
         ApiProxyKey {
             enabled: false,
@@ -85,7 +106,7 @@ fn disabled_key_and_image_only_key_have_no_native_models() {
             ..ApiProxyKey::default()
         },
     ] {
-        let catalog = catalog_for_key(&AppSettings::default(), &key);
+        let catalog = catalog_for_key(&AppSettings::default(), &key, false);
         assert!(slugs(&catalog).is_empty());
         assert!(!catalog["models"].as_array().unwrap().is_empty());
     }

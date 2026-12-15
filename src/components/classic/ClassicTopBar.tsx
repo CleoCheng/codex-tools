@@ -3,9 +3,11 @@ import {
   ProviderSwitch,
   type AccountProvider,
 } from "../workspace/ProviderSwitch";
+import { providerNames } from "../workspace/accountProviders";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { MouseEvent } from "react";
 import { preloadWorkspaceView } from "../workspace/viewModules";
+import { SlidingSelection } from "../ui/SlidingSelection";
 
 import { useI18n } from "../../i18n/I18nProvider";
 import type { ThemeMode } from "../../types/app";
@@ -93,7 +95,7 @@ export function ClassicTopBar({
     { id: "settings", label: copy.bottomDock.settings },
   ];
   const navItems =
-    provider === "claude"
+    provider !== "codex"
       ? allNavItems.filter(
           (item) => item.id === "accounts" || item.id === "settings",
         )
@@ -152,12 +154,15 @@ export function ClassicTopBar({
               <span>{item.label}</span>
             </button>
           ))}
+          <SlidingSelection value={`${provider}:${activeTab}`} />
         </nav>
       </aside>
       <header className="appToolbar">
         <div className="toolbarHeading">
-          <span>{activeTab === "settings" ? "Codex Tools" : provider === "codex" ? "Codex" : "Claude"}</span>
-          <h2>{navItems.find((item) => item.id === activeTab)?.label}</h2>
+          <span key={activeTab === "settings" ? "app" : provider}>
+            {activeTab === "settings" ? "Codex Tools" : providerNames[provider]}
+          </span>
+          <h2 key={activeTab}>{navItems.find((item) => item.id === activeTab)?.label}</h2>
         </div>
         <div
           className="toolbarDragRegion"
@@ -166,13 +171,17 @@ export function ClassicTopBar({
         />
         <div className="topActions">
           <button
-            className="iconButton"
+            className="iconButton themeMotionButton"
+            data-theme-mode={themeMode}
             onClick={onToggleTheme}
             title={copy.settings.theme.switchAriaLabel}
             aria-label={copy.settings.theme.switchAriaLabel}
             type="button"
           >
-            {themeMode === "dark" ? <SunIcon /> : <MoonIcon />}
+            <span className="themeMotionGlyphs" aria-hidden="true">
+              <SunIcon />
+              <MoonIcon />
+            </span>
           </button>
           {showRefresh ? (
             <button

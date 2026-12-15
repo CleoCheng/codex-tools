@@ -1,4 +1,5 @@
 mod account_switch;
+mod antigravity;
 mod auto_switch;
 mod auto_switch_continue;
 mod auto_switch_local;
@@ -2948,8 +2949,11 @@ async fn clear_api_proxy_usage_stats(
 }
 
 #[tauri::command]
-fn get_api_proxy_supported_models() -> Result<Vec<String>, String> {
-    Ok(proxy_service::get_api_proxy_supported_models_internal())
+async fn get_api_proxy_supported_models(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    proxy_service::refresh_desktop_proxy_models(&app, state.inner()).await
 }
 
 #[tauri::command]
@@ -3366,6 +3370,7 @@ pub fn run() {
         }))
         .manage(AppState::default())
         .manage(claude::ClaudeState::default())
+        .manage(antigravity::AntigravityState::default())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -3454,6 +3459,14 @@ pub fn run() {
             authorization_apps::choose_authorization_app,
             authorization_apps::open_authorization_url,
             claude::claude_list_accounts,
+            antigravity::antigravity_list_accounts,
+            antigravity::antigravity_refresh_quota,
+            antigravity::antigravity_prepare_oauth,
+            antigravity::antigravity_complete_oauth,
+            antigravity::antigravity_cancel_oauth,
+            antigravity::antigravity_import_current,
+            antigravity::antigravity_switch_account,
+            antigravity::antigravity_delete_account,
             claude::claude_import_desktop_account,
             claude::claude_switch_desktop_account,
             claude::claude_prepare_oauth,

@@ -31,8 +31,16 @@ use request_policy::api_proxy_service_tier_for_upstream;
 mod codex_binding;
 #[path = "proxy_service/codex_catalog.rs"]
 mod codex_catalog;
+#[path = "proxy_service/client_identity.rs"]
+mod client_identity;
+#[path = "proxy_service/discovery.rs"]
+mod discovery;
 #[path = "proxy_service/model_catalog.rs"]
 mod model_catalog;
+#[path = "proxy_service/upstream_http.rs"]
+mod upstream_http;
+#[path = "proxy_service/agy/mod.rs"]
+mod agy;
 #[cfg(feature = "desktop")]
 pub(crate) use codex_binding::{
     bind_codex_to_api_proxy_internal, sync_bound_codex_catalog_internal,
@@ -42,11 +50,11 @@ mod image_transport;
 #[path = "proxy_service/responses_lite.rs"]
 mod responses_lite;
 use image_transport::{native_image_payload, validate_native_image_response};
+#[cfg(test)]
+use model_catalog::MODELS;
 use model_catalog::{
     is_responses_lite_model, map_client_model_to_upstream, normalize_model_for_client,
-    upstream_codex_client_identity, MODELS,
 };
-pub(crate) use model_catalog::{CODEX_CLIENT_VERSION, CODEX_USER_AGENT};
 use responses_lite::normalize_responses_lite_payload;
 #[cfg(test)]
 #[path = "proxy_service/astra_tests.rs"]
@@ -104,6 +112,7 @@ use axum::routing::any;
 use axum::routing::get;
 use axum::routing::post;
 use axum::Json;
+use axum::Extension;
 use axum::Router;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -111,6 +120,7 @@ use flate2::read::DeflateDecoder;
 use flate2::read::GzDecoder;
 use flate2::read::ZlibDecoder;
 use futures_util::SinkExt;
+use futures_util::FutureExt;
 use futures_util::Stream;
 use futures_util::StreamExt;
 use if_addrs::IfAddr;
@@ -493,7 +503,7 @@ struct ProxyContext {
     storage: ProxyStorageContext,
     api_keys: Arc<RwLock<Vec<ApiProxyKey>>>,
     upstream_base_url: String,
-    client: reqwest::Client,
+    client: upstream_http::UpstreamHttp,
     shared: Arc<tokio::sync::Mutex<ApiProxyRuntimeSnapshot>>,
     request_body_limit_bytes: usize,
 }
@@ -510,7 +520,7 @@ type UpstreamByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Sen
 
 enum CodexUpstreamResponse {
     Http(reqwest::Response),
-    WebSocket {
+    EventStream {
         headers: HeaderMap,
         stream: UpstreamByteStream,
     },
@@ -533,14 +543,14 @@ impl CodexUpstreamResponse {
     fn status(&self) -> StatusCode {
         match self {
             Self::Http(response) => response.status(),
-            Self::WebSocket { .. } | Self::Stream { .. } => StatusCode::OK,
+            Self::EventStream { .. } | Self::Stream { .. } => StatusCode::OK,
         }
     }
 
     fn headers(&self) -> &HeaderMap {
         match self {
             Self::Http(response) => response.headers(),
-            Self::WebSocket { headers, .. } | Self::Stream { headers, .. } => headers,
+            Self::EventStream { headers, .. } | Self::Stream { headers, .. } => headers,
         }
     }
 
@@ -562,7 +572,7 @@ impl CodexUpstreamResponse {
                 };
                 (headers, Box::pin(output))
             }
-            Self::WebSocket { headers, stream } | Self::Stream { headers, stream } => {
+            Self::EventStream { headers, stream } | Self::Stream { headers, stream } => {
                 (headers, stream)
             }
         }
@@ -578,7 +588,7 @@ impl CodexUpstreamResponse {
                     .map_err(|error| format!("读取上游响应失败: {error}"))?;
                 Ok((headers, body))
             }
-            Self::WebSocket { headers, stream } | Self::Stream { headers, stream } => {
+            Self::EventStream { headers, stream } | Self::Stream { headers, stream } => {
                 let body = collect_upstream_stream_bytes(stream).await?;
                 Ok((headers, body))
             }
@@ -630,6 +640,7 @@ impl CompactUpstreamFailure {
 
 struct ApiProxyHandleState {
     port: u16,
+    agy_port: Option<u16>,
     api_keys: Arc<RwLock<Vec<ApiProxyKey>>>,
     task_finished: bool,
     shared: Arc<tokio::sync::Mutex<ApiProxyRuntimeSnapshot>>,
@@ -763,13 +774,18 @@ pub(crate) async fn get_api_proxy_status_with_runtime(
         guard.as_ref().map(snapshot_handle_state)
     };
 
-    match handle_state {
-        Some(handle_state) => Ok(status_from_handle_state(handle_state).await),
-        None => Ok(stopped_status(
-            read_persisted_api_proxy_key(storage).await?,
-            None,
-        )),
+    let status = match handle_state {
+        Some(handle_state) => status_from_handle_state(handle_state).await,
+        None => stopped_status(read_persisted_api_proxy_key(storage).await?, None),
+    };
+    Ok(with_agy_status(status))
+}
+
+fn with_agy_status(mut status: ApiProxyStatus) -> ApiProxyStatus {
+    if cfg!(feature = "desktop") && !status.running {
+        status.agy_installed = agy::executable().is_some();
     }
+    status
 }
 
 #[cfg(feature = "desktop")]
@@ -1080,11 +1096,12 @@ pub(crate) async fn start_api_proxy_internal(
     let (sentinel_tx, sentinel_rx) = tokio::sync::mpsc::unbounded_channel();
     storage.sentinel_tx = Some(sentinel_tx);
     crate::fingerprint::spawn_proxy_sentinel(app.clone(), sentinel_rx);
-    let status = start_api_proxy_with_runtime(
+    let status = start_api_proxy_with_agy(
         &storage,
         &state.api_proxy,
         preferred_port,
         DESKTOP_API_PROXY_BIND_HOST,
+        agy::executable(),
     )
     .await?;
     codex_binding::sync_bound_codex_catalog(&storage).await?;
@@ -1096,6 +1113,16 @@ pub(crate) async fn start_api_proxy_with_runtime(
     runtime_slot: &tokio::sync::Mutex<Option<ApiProxyRuntimeHandle>>,
     preferred_port: Option<u16>,
     bind_host: &str,
+) -> Result<ApiProxyStatus, String> {
+    start_api_proxy_with_agy(storage, runtime_slot, preferred_port, bind_host, None).await
+}
+
+async fn start_api_proxy_with_agy(
+    storage: &ProxyStorageContext,
+    runtime_slot: &tokio::sync::Mutex<Option<ApiProxyRuntimeHandle>>,
+    preferred_port: Option<u16>,
+    bind_host: &str,
+    agy_binary: Option<PathBuf>,
 ) -> Result<ApiProxyStatus, String> {
     let existing_handle = {
         let mut guard = runtime_slot.lock().await;
@@ -1112,11 +1139,12 @@ pub(crate) async fn start_api_proxy_with_runtime(
     };
 
     if let Some(existing_handle) = existing_handle {
-        return Ok(status_from_handle_state(existing_handle).await);
+        return Ok(with_agy_status(status_from_handle_state(existing_handle).await));
     }
 
+    discovery::load_cache(&storage.data_dir);
     let available_accounts = load_proxy_candidates(storage).await?;
-    if available_accounts.is_empty() {
+    if available_accounts.is_empty() && agy_binary.is_none() {
         return Err("暂无可用于代理的账号，请先添加并授权账号。".to_string());
     }
 
@@ -1133,16 +1161,17 @@ pub(crate) async fn start_api_proxy_with_runtime(
         .local_addr()
         .map_err(|error| format!("读取代理端口失败: {error}"))?
         .port();
+    let (agy_listener, agy_port) = if let Some(binary) = agy_binary {
+        let listener = agy::bind(&storage.data_dir).await?;
+        let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+        (Some((listener, agy::LocalRoute(Arc::new(binary)))), Some(port))
+    } else {
+        (None, None)
+    };
     let api_keys = ensure_persisted_api_proxy_keys(storage).await?;
     let shared_api_keys = Arc::new(RwLock::new(api_keys));
 
-    let client = reqwest::Client::builder()
-        .user_agent("codex-tools-proxy/0.1")
-        .timeout(std::time::Duration::from_secs(
-            DEFAULT_PROXY_UPSTREAM_TIMEOUT_SECS,
-        ))
-        .build()
-        .map_err(|error| format!("创建代理 HTTP 客户端失败: {error}"))?;
+    let client = upstream_http::UpstreamHttp::new()?;
 
     let shared = Arc::new(tokio::sync::Mutex::new(ApiProxyRuntimeSnapshot::default()));
     let request_body_limit = resolve_proxy_request_body_limit_bytes();
@@ -1174,11 +1203,20 @@ pub(crate) async fn start_api_proxy_with_runtime(
         .with_state(context.clone());
 
     let task = tokio::spawn(async move {
-        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        let shutdown = async move {
             let _ = shutdown_rx.await;
-        });
-
-        if let Err(error) = server.await {
+        }.shared();
+        let local_router = router.clone();
+        let server = axum::serve(listener, router).with_graceful_shutdown(shutdown.clone());
+        let agy_server = async move {
+            if let Some((listener, bridge)) = agy_listener {
+                axum::serve(listener, local_router.layer(Extension(bridge)))
+                    .with_graceful_shutdown(shutdown).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let (main_result, agy_result) = tokio::join!(server, agy_server);
+        if let Err(error) = main_result.and(agy_result) {
             let mut snapshot = context.shared.lock().await;
             snapshot.last_error = Some(format!("代理服务异常退出: {error}"));
         }
@@ -1186,6 +1224,7 @@ pub(crate) async fn start_api_proxy_with_runtime(
 
     let handle = ApiProxyRuntimeHandle {
         port,
+        agy_port,
         api_keys: shared_api_keys,
         shutdown_tx: Some(shutdown_tx),
         task,
@@ -1196,7 +1235,7 @@ pub(crate) async fn start_api_proxy_with_runtime(
     let mut guard = runtime_slot.lock().await;
     *guard = Some(handle);
 
-    Ok(status)
+    Ok(with_agy_status(status))
 }
 
 #[cfg(feature = "desktop")]
@@ -1218,10 +1257,7 @@ pub(crate) async fn stop_api_proxy_with_runtime(
     };
 
     let Some(mut handle) = handle else {
-        return Ok(stopped_status(
-            read_persisted_api_proxy_key(storage).await?,
-            None,
-        ));
+        return Ok(with_agy_status(stopped_status(read_persisted_api_proxy_key(storage).await?, None)));
     };
 
     if let Some(shutdown_tx) = handle.shutdown_tx.take() {
@@ -1230,10 +1266,7 @@ pub(crate) async fn stop_api_proxy_with_runtime(
     let _ = handle.task.await;
 
     let snapshot = handle.shared.lock().await.clone();
-    Ok(stopped_status(
-        read_current_api_key(&handle.api_keys),
-        snapshot.last_error,
-    ))
+    Ok(with_agy_status(stopped_status(read_current_api_key(&handle.api_keys), snapshot.last_error)))
 }
 
 #[cfg(feature = "desktop")]
@@ -1271,36 +1304,49 @@ pub(crate) async fn refresh_api_proxy_key_with_runtime(
         guard.as_ref().map(snapshot_handle_state)
     };
 
-    match handle_state {
-        Some(handle_state) => Ok(status_from_handle_state(handle_state).await),
-        None => Ok(stopped_status(new_api_key, None)),
-    }
+    let status = match handle_state {
+        Some(handle_state) => status_from_handle_state(handle_state).await,
+        None => stopped_status(new_api_key, None),
+    };
+    Ok(with_agy_status(status))
 }
 
 async fn health_handler() -> impl IntoResponse {
     Json(json!({ "ok": true }))
 }
 
+pub(crate) async fn refresh_proxy_model_catalog(storage: &ProxyStorageContext) {
+    if let Err(error) = discovery::refresh(&storage.data_dir).await {
+        log::warn!("Codex model catalog refresh failed: {error}");
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn refresh_desktop_proxy_models(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<Vec<String>, String> {
+    let storage = app_proxy_storage_context(app, state)?;
+    refresh_proxy_model_catalog(&storage).await;
+    if let Err(error) = codex_binding::sync_bound_codex_catalog(&storage).await {
+        log::warn!("Bound Codex model catalog sync failed: {error}");
+    }
+    Ok(get_api_proxy_supported_models_internal())
+}
+
 pub(crate) fn get_api_proxy_supported_models_internal() -> Vec<String> {
-    MODELS.iter().map(|model| (*model).to_string()).collect()
+    let mut names = discovery::snapshot().names.clone();
+    names.extend(agy::names().map(str::to_owned));
+    names
 }
 
 pub(crate) fn sanitize_api_proxy_disabled_models_for_settings(models: Vec<String>) -> Vec<String> {
-    let disabled = models
-        .into_iter()
-        .filter_map(|model| normalize_api_proxy_config_model_name(&model))
-        .filter(|model| MODELS.contains(&model.as_str()))
-        .collect::<HashSet<_>>();
-
-    MODELS
-        .iter()
-        .filter(|model| disabled.contains(**model))
-        .map(|model| (*model).to_string())
-        .collect()
+    sanitize_api_proxy_allowed_models(models)
 }
 
 async fn models_handler(
     State(context): State<Arc<ProxyContext>>,
+    local: Option<Extension<agy::LocalRoute>>,
     headers: HeaderMap,
 ) -> Response<Body> {
     let proxy_key = match authorize_proxy_request(&headers, &context.api_keys) {
@@ -1315,17 +1361,17 @@ async fn models_handler(
             return json_error_response(StatusCode::BAD_GATEWAY, &error);
         }
     };
-
     Json(json!({
         "object": "list",
         "data": api_proxy_visible_models_for_key(&settings, &proxy_key)
             .iter()
+            .filter(|model| local.is_some() || !agy::routes(model))
             .map(|model| {
                 json!({
                     "id": model,
                     "object": "model",
                     "created": 0,
-                    "owned_by": "openai",
+                    "owned_by": if agy::routes(model) { "google" } else { "openai" },
                 })
             })
             .collect::<Vec<_>>(),
@@ -1418,6 +1464,7 @@ async fn responses_handler(
     State(context): State<Arc<ProxyContext>>,
     request: Request,
 ) -> Response<Body> {
+    let local = request.extensions().get::<agy::LocalRoute>().cloned();
     let headers = request.headers().clone();
     let proxy_key = match authorize_proxy_request(&headers, &context.api_keys) {
         Ok(proxy_key) => proxy_key,
@@ -1443,11 +1490,66 @@ async fn responses_handler(
 
     let session_affinity_key = request_session_affinity_key(&headers, &request_json);
 
-    let (upstream_payload, downstream_stream) =
+    let (mut upstream_payload, downstream_stream) =
         match normalize_openai_responses_request(request_json) {
             Ok(value) => value,
             Err(message) => return invalid_request_response(&message),
         };
+
+    if upstream_payload["model"].as_str().is_some_and(agy::routes) {
+        let upstream_response = match agy::send(
+            &context,
+            &proxy_key,
+            "/v1/responses",
+            local.as_ref(),
+            &headers,
+            &upstream_payload,
+            false,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        update_proxy_error(&context, None).await;
+        let usage_metadata =
+            api_proxy_usage_metadata(&proxy_key, "/v1/responses", &upstream_payload);
+        if downstream_stream {
+            return build_passthrough_sse_response(
+                upstream_response,
+                context.storage.clone(),
+                usage_metadata,
+            );
+        }
+        let (upstream_headers, upstream_body) = match upstream_response.into_bytes().await {
+            Ok(value) => value,
+            Err(error) => {
+                let message = format!("读取 Antigravity 上游响应失败: {error}");
+                update_proxy_error(&context, Some(message.clone())).await;
+                return json_error_response(StatusCode::BAD_GATEWAY, &message);
+            }
+        };
+        let completed = match extract_completed_response_from_sse(&upstream_body) {
+            Ok(value) => value,
+            Err(message) => {
+                update_proxy_error(&context, Some(message.clone())).await;
+                return json_error_response(StatusCode::BAD_GATEWAY, &message);
+            }
+        };
+        record_api_proxy_tokens_from_response(&context.storage, &usage_metadata, &completed).await;
+        let completed = rewrite_response_models_for_client(completed);
+        let body = match serde_json::to_vec(&completed) {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(error) => {
+                let message = format!("序列化 responses 响应失败: {error}");
+                update_proxy_error(&context, Some(message.clone())).await;
+                return json_error_response(StatusCode::BAD_GATEWAY, &message);
+            }
+        };
+        return build_json_proxy_response(StatusCode::OK, &upstream_headers, body);
+    }
+
+    agy::convert_history_for_openai(&mut upstream_payload);
 
     if downstream_stream {
         let (upstream_response, usage_metadata) = match execute_streaming_codex_request(
@@ -1496,10 +1598,42 @@ async fn responses_handler(
     }
 }
 
+async fn send_responses_request(
+    context: &ProxyContext,
+    key: &ApiProxyKey,
+    route: &str,
+    local: Option<&agy::LocalRoute>,
+    headers: &HeaderMap,
+    payload: &mut Value,
+    session_affinity_key: Option<&str>,
+) -> Result<(Option<ProxyCandidate>, CodexUpstreamResponse), Response<Body>> {
+    let result = if payload["model"].as_str().is_some_and(agy::routes) {
+        let response = agy::send(context, key, route, local, headers, payload, false).await?;
+        (None, response)
+    } else {
+        agy::convert_history_for_openai(payload);
+        let (candidate, response) = send_codex_request_over_candidates(
+            context,
+            key,
+            route,
+            CodexUpstreamEndpoint::Responses,
+            headers,
+            payload,
+            session_affinity_key,
+        )
+        .await?;
+        update_proxy_target(context, &candidate).await;
+        (Some(candidate), response)
+    };
+    update_proxy_error(context, None).await;
+    Ok(result)
+}
+
 async fn responses_compact_handler(
     State(context): State<Arc<ProxyContext>>,
     request: Request,
 ) -> Response<Body> {
+    let local = request.extensions().get::<agy::LocalRoute>().cloned();
     let headers = request.headers().clone();
     let proxy_key = match authorize_proxy_request(&headers, &context.api_keys) {
         Ok(proxy_key) => proxy_key,
@@ -1530,6 +1664,7 @@ async fn responses_compact_handler(
     handle_responses_compact(
         context,
         proxy_key,
+        local,
         headers,
         request_json,
         client_wants_stream,
@@ -1541,6 +1676,7 @@ async fn responses_compact_handler(
 async fn handle_responses_compact(
     context: Arc<ProxyContext>,
     proxy_key: ApiProxyKey,
+    local: Option<agy::LocalRoute>,
     headers: HeaderMap,
     request_json: Value,
     client_wants_stream: bool,
@@ -1548,10 +1684,17 @@ async fn handle_responses_compact(
 ) -> Response<Body> {
     let session_affinity_key = request_session_affinity_key(&headers, &request_json);
 
-    let upstream_payload = match normalize_openai_compact_request(request_json) {
+    let mut upstream_payload = match normalize_openai_compact_request(request_json) {
         Ok(value) => value,
         Err(message) => return invalid_request_response(&message),
     };
+
+    if upstream_payload["model"].as_str().is_some_and(agy::routes) {
+        return agy::compact(
+            &context, &proxy_key, route, local.as_ref(), &headers, &upstream_payload, client_wants_stream,
+        ).await;
+    }
+    agy::convert_history_for_openai(&mut upstream_payload);
 
     if client_wants_stream {
         return stream_compact_response_with_optional_keepalive(
@@ -1716,8 +1859,12 @@ fn build_compact_keepalive_stream_response(
             Ok((candidate, compact_response, _headers)) => {
                 update_proxy_target(&context, &candidate).await;
                 update_proxy_error(&context, None).await;
-                let usage_metadata =
-                    api_proxy_usage_metadata(&proxy_key, &candidate, route, &upstream_payload);
+                let usage_metadata = api_proxy_usage_metadata_for_candidate(
+                    &proxy_key,
+                    &candidate,
+                    route,
+                    &upstream_payload,
+                );
                 record_api_proxy_tokens_from_response(
                     &context.storage,
                     &usage_metadata,
@@ -1765,8 +1912,54 @@ async fn finish_compact_success(
     as_stream: bool,
 ) -> Response<Body> {
     update_proxy_target(context, &candidate).await;
+    build_compact_client_response_with_candidate(
+        context,
+        proxy_key,
+        Some(&candidate),
+        route,
+        upstream_payload,
+        compact_response,
+        upstream_headers,
+        as_stream,
+    )
+    .await
+}
+
+async fn build_compact_client_response(
+    context: &ProxyContext,
+    proxy_key: &ApiProxyKey,
+    route: &str,
+    upstream_payload: &Value,
+    compact_response: Value,
+    upstream_headers: HeaderMap,
+    as_stream: bool,
+) -> Response<Body> {
+    build_compact_client_response_with_candidate(
+        context,
+        proxy_key,
+        None,
+        route,
+        upstream_payload,
+        compact_response,
+        upstream_headers,
+        as_stream,
+    )
+    .await
+}
+
+async fn build_compact_client_response_with_candidate(
+    context: &ProxyContext,
+    proxy_key: &ApiProxyKey,
+    candidate: Option<&ProxyCandidate>,
+    route: &str,
+    upstream_payload: &Value,
+    compact_response: Value,
+    upstream_headers: HeaderMap,
+    as_stream: bool,
+) -> Response<Body> {
     update_proxy_error(context, None).await;
-    let usage_metadata = api_proxy_usage_metadata(proxy_key, &candidate, route, upstream_payload);
+    let usage_metadata =
+        api_proxy_usage_metadata_opt(proxy_key, candidate, route, upstream_payload);
     record_api_proxy_tokens_from_response(&context.storage, &usage_metadata, &compact_response)
         .await;
 
@@ -1817,7 +2010,8 @@ async fn execute_streaming_codex_request(
     .await?;
     update_proxy_target(context, &candidate).await;
     update_proxy_error(context, None).await;
-    let usage_metadata = api_proxy_usage_metadata(proxy_key, &candidate, route, upstream_payload);
+    let usage_metadata =
+        api_proxy_usage_metadata_for_candidate(proxy_key, &candidate, route, upstream_payload);
     Ok((upstream_response, usage_metadata))
 }
 
@@ -1862,7 +2056,7 @@ async fn execute_non_streaming_codex_request(
         };
 
         let usage_metadata =
-            api_proxy_usage_metadata(proxy_key, &candidate, route, upstream_payload);
+            api_proxy_usage_metadata_for_candidate(proxy_key, &candidate, route, upstream_payload);
         let response_model = response_model_from_value(&completed);
         let usage = api_proxy_usage_tokens_from_response(&completed);
 
@@ -2351,7 +2545,7 @@ async fn forward_image_request(
     let (candidate, upstream_response) = upstream;
     update_proxy_target(&context, &candidate).await;
     update_proxy_error(&context, None).await;
-    let usage_metadata = api_proxy_usage_metadata(&proxy_key, &candidate, route, &upstream_payload);
+    let usage_metadata = api_proxy_usage_metadata(&proxy_key, route, &upstream_payload);
 
     if downstream_stream && matches!(&candidate.source_kind, AccountSourceKind::Chatgpt) {
         build_native_image_streaming_response(
@@ -2416,7 +2610,7 @@ async fn forward_image_request(
                 }
             };
             let usage_metadata =
-                api_proxy_usage_metadata(&proxy_key, &candidate, route, &upstream_payload);
+                api_proxy_usage_metadata(&proxy_key, route, &upstream_payload);
             record_api_proxy_tokens_from_response(&context.storage, &usage_metadata, &completed)
                 .await;
             let converted = match if native_images {
@@ -2461,6 +2655,7 @@ async fn forward_image_request(
 
 async fn responses_websocket_handler(
     State(context): State<Arc<ProxyContext>>,
+    local: Option<Extension<agy::LocalRoute>>,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response<Body> {
@@ -2488,8 +2683,9 @@ async fn responses_websocket_handler(
         );
     };
 
-    ws.on_upgrade(move |socket| handle_responses_websocket(socket, context, proxy_key, headers))
-        .into_response()
+    ws.on_upgrade(move |socket| {
+        handle_responses_websocket(socket, context, proxy_key, local.map(|Extension(route)| route), headers)
+    }).into_response()
 }
 
 fn responses_websocket_requires_http_fallback(headers: &HeaderMap) -> bool {
@@ -2505,10 +2701,11 @@ async fn handle_responses_websocket(
     mut socket: AxumWebSocket,
     context: Arc<ProxyContext>,
     proxy_key: ApiProxyKey,
+    local: Option<agy::LocalRoute>,
     headers: HeaderMap,
 ) {
     let session_affinity_key = request_session_affinity_key_from_headers(&headers);
-    let upstream_payload = match receive_responses_websocket_create(&mut socket).await {
+    let mut upstream_payload = match receive_responses_websocket_create(&mut socket).await {
         Ok(value) => value,
         Err(message) => {
             let _ = send_responses_websocket_error(&mut socket, &message).await;
@@ -2519,13 +2716,13 @@ async fn handle_responses_websocket(
     let session_affinity_key = session_affinity_key
         .or_else(|| request_session_affinity_key_from_payload(&upstream_payload));
 
-    let upstream = match send_codex_request_over_candidates(
+    let (candidate, upstream_response) = match send_responses_request(
         &context,
         &proxy_key,
         "/v1/responses websocket",
-        CodexUpstreamEndpoint::Responses,
+        local.as_ref(),
         &headers,
-        &upstream_payload,
+        &mut upstream_payload,
         session_affinity_key.as_deref(),
     )
     .await
@@ -2542,12 +2739,9 @@ async fn handle_responses_websocket(
         }
     };
 
-    let (candidate, upstream_response) = upstream;
-    update_proxy_target(&context, &candidate).await;
-    update_proxy_error(&context, None).await;
-    let usage_metadata = api_proxy_usage_metadata(
+    let usage_metadata = api_proxy_usage_metadata_opt(
         &proxy_key,
-        &candidate,
+        candidate.as_ref(),
         "/v1/responses websocket",
         &upstream_payload,
     );
@@ -3214,13 +3408,18 @@ fn normalize_openai_responses_request(mut request: Value) -> Result<(Value, bool
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let agy_model = agy::routes(&model);
     object.insert("model".to_string(), Value::String(model));
     object.insert("stream".to_string(), Value::Bool(true));
     object.insert("store".to_string(), Value::Bool(false));
-    object.insert(
-        "service_tier".to_string(),
-        Value::String(api_proxy_service_tier_for_upstream(object)?),
-    );
+    if agy_model {
+        object.remove("service_tier");
+    } else {
+        object.insert(
+            "service_tier".to_string(),
+            Value::String(api_proxy_service_tier_for_upstream(object)?),
+        );
+    }
     if !object.contains_key("instructions") {
         object.insert("instructions".to_string(), Value::String(String::new()));
     }
@@ -3325,11 +3524,16 @@ fn normalize_openai_compact_request(request: Value) -> Result<Value, String> {
             .and_then(|reasoning| reasoning.get("effort"))
             .and_then(Value::as_str),
     )?;
+    let agy_model = agy::routes(&model);
     normalized.insert("model".to_string(), Value::String(model));
-    normalized.insert(
-        "service_tier".to_string(),
-        Value::String(api_proxy_service_tier_for_upstream(request_object)?),
-    );
+    if agy_model {
+        normalized.remove("service_tier");
+    } else {
+        normalized.insert(
+            "service_tier".to_string(),
+            Value::String(api_proxy_service_tier_for_upstream(request_object)?),
+        );
+    }
 
     if normalized
         .get("prompt_cache_key")
@@ -4902,6 +5106,9 @@ async fn send_codex_request_over_candidates_with_exclusions(
     session_affinity_key: Option<&str>,
     excluded_account_keys: &HashSet<String>,
 ) -> Result<(ProxyCandidate, CodexUpstreamResponse, bool), Response<Body>> {
+    if payload["model"].as_str().is_some_and(agy::routes) {
+        return Err(invalid_request_response("Gemini models use the Responses API."));
+    }
     let selection = match load_proxy_candidate_selection(&context.storage).await {
         Ok(selection) => selection,
         Err(error) => {
@@ -5009,7 +5216,7 @@ async fn send_codex_request_over_candidates_with_exclusions(
                     upstream
                 };
 
-                record_api_proxy_call_success(context, proxy_key, &candidate, route, payload).await;
+                record_api_proxy_call_success(context, proxy_key, route, payload).await;
                 if matches!(load_balance.mode, ApiProxyLoadBalanceMode::Sequential) {
                     bind_sequential_session_proxy_account(
                         context,
@@ -5150,7 +5357,8 @@ async fn forward_codex_request_with_candidate(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let uses_responses_lite = payload_uses_responses_lite(&upstream_payload);
-    let (version, user_agent) = upstream_codex_client_identity(headers, uses_responses_lite);
+    let identity = client_identity::snapshot();
+    let (version, user_agent) = identity.headers(headers, uses_responses_lite);
 
     if matches!(endpoint, CodexUpstreamEndpoint::Responses)
         && matches!(&candidate.source_kind, AccountSourceKind::Chatgpt)
@@ -5180,6 +5388,7 @@ async fn forward_codex_request_with_candidate(
 
     let mut request = context
         .client
+        .client()
         .post(&upstream_url)
         .header(
             "Authorization",
@@ -5218,12 +5427,16 @@ async fn forward_codex_request_with_candidate(
         request
     };
 
-    request
+    let request = request
         .body(serialized)
-        .send()
+        .build()
+        .map_err(|error| error.without_url().to_string())?;
+    context
+        .client
+        .send(request)
         .await
         .map(CodexUpstreamResponse::Http)
-        .map_err(|error| format!("请求上游失败 {upstream_url}: {error}"))
+        .map_err(|error| format!("请求上游失败: {error}"))
 }
 
 async fn forward_codex_websocket_request_with_candidate(
@@ -5326,7 +5539,7 @@ async fn forward_codex_websocket_request_with_candidate(
         }
     };
 
-    Ok(CodexUpstreamResponse::WebSocket {
+    Ok(CodexUpstreamResponse::EventStream {
         headers,
         stream: Box::pin(output),
     })
@@ -5436,23 +5649,18 @@ fn api_proxy_disabled_model_set(settings: &AppSettings) -> HashSet<String> {
         .api_proxy_disabled_models
         .iter()
         .filter_map(|model| normalize_api_proxy_config_model_name(model))
-        .filter(|model| MODELS.contains(&model.as_str()))
         .collect()
 }
 
-fn api_proxy_visible_models(settings: &AppSettings) -> Vec<&'static str> {
+fn api_proxy_visible_models(settings: &AppSettings) -> Vec<String> {
     let disabled = api_proxy_disabled_model_set(settings);
-    MODELS
-        .iter()
-        .copied()
-        .filter(|model| !disabled.contains(*model))
+    get_api_proxy_supported_models_internal()
+        .into_iter()
+        .filter(|model| !disabled.contains(model))
         .collect()
 }
 
-fn api_proxy_visible_models_for_key(
-    settings: &AppSettings,
-    key: &ApiProxyKey,
-) -> Vec<&'static str> {
+fn api_proxy_visible_models_for_key(settings: &AppSettings, key: &ApiProxyKey) -> Vec<String> {
     let visible = api_proxy_visible_models(settings);
     if key.allowed_models.is_empty() {
         return visible;
@@ -5465,7 +5673,7 @@ fn api_proxy_visible_models_for_key(
         .collect::<HashSet<_>>();
     visible
         .into_iter()
-        .filter(|model| allowed.contains(*model))
+        .filter(|model| allowed.contains(model))
         .collect()
 }
 
@@ -5489,6 +5697,21 @@ fn ensure_api_proxy_payload_models_enabled(
 }
 
 fn ensure_api_proxy_key_allows_payload(key: &ApiProxyKey, payload: &Value) -> Result<(), String> {
+    ensure_api_proxy_key_allows_model_and_effort(key, payload)?;
+    if !key.allowed_service_tiers.is_empty() {
+        let requested = api_proxy_service_tier_from_payload(payload)
+            .unwrap_or_else(|| DEFAULT_API_PROXY_SERVICE_TIER.to_string());
+        if !key.allowed_service_tiers.contains(&requested) {
+            return Err(format!(
+                "平台 Key {} 未绑定服务等级: {}",
+                key.label, requested
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_api_proxy_key_allows_model_and_effort(key: &ApiProxyKey, payload: &Value) -> Result<(), String> {
     let requested_models = api_proxy_requested_models_from_payload(payload);
     if !key.allowed_models.is_empty() {
         let allowed = key
@@ -5516,17 +5739,6 @@ fn ensure_api_proxy_key_allows_payload(key: &ApiProxyKey, payload: &Value) -> Re
         if !key.allowed_reasoning_efforts.contains(&requested) {
             return Err(format!(
                 "平台 Key {} 未绑定推理等级: {}",
-                key.label, requested
-            ));
-        }
-    }
-
-    if !key.allowed_service_tiers.is_empty() {
-        let requested = api_proxy_service_tier_from_payload(payload)
-            .unwrap_or_else(|| DEFAULT_API_PROXY_SERVICE_TIER.to_string());
-        if !key.allowed_service_tiers.contains(&requested) {
-            return Err(format!(
-                "平台 Key {} 未绑定服务等级: {}",
                 key.label, requested
             ));
         }
@@ -6572,7 +6784,7 @@ fn normalize_api_proxy_key_store(store: &mut ApiProxyKeyStore) {
         if key.updated_at <= 0 {
             key.updated_at = key.created_at;
         }
-        key.allowed_models = sanitize_api_proxy_allowed_models(key.allowed_models);
+        // Persisted restrictions may refer to a discovered model currently offline.
         key.allowed_reasoning_efforts =
             sanitize_api_proxy_reasoning_efforts(key.allowed_reasoning_efforts);
         key.allowed_service_tiers = sanitize_api_proxy_service_tiers(key.allowed_service_tiers);
@@ -6666,13 +6878,11 @@ fn sanitize_api_proxy_allowed_models(models: Vec<String>) -> Vec<String> {
     let selected = models
         .into_iter()
         .filter_map(|model| normalize_api_proxy_config_model_name(&model))
-        .filter(|model| MODELS.contains(&model.as_str()))
         .collect::<HashSet<_>>();
 
-    MODELS
-        .iter()
-        .filter(|model| selected.contains(**model))
-        .map(|model| (*model).to_string())
+    get_api_proxy_supported_models_internal()
+        .into_iter()
+        .filter(|model| selected.contains(model))
         .collect()
 }
 
@@ -6725,18 +6935,21 @@ async fn api_proxy_usage_sender(
 async fn record_api_proxy_call_success(
     context: &ProxyContext,
     proxy_key: &ApiProxyKey,
-    candidate: &ProxyCandidate,
     route: &str,
     payload: &Value,
 ) {
-    let metadata = api_proxy_usage_metadata(proxy_key, candidate, route, payload);
+    let metadata = api_proxy_usage_metadata(proxy_key, route, payload);
+    record_api_proxy_call(&context.storage, &metadata).await;
+}
+
+async fn record_api_proxy_call(storage: &ProxyStorageContext, metadata: &ApiProxyUsageMetadata) {
     if let Err(error) = append_api_proxy_usage_event(
-        &context.storage,
-        api_proxy_usage_event(&metadata, 1, 0, now_unix_seconds()),
+        storage,
+        api_proxy_usage_event(metadata, 1, 0, now_unix_seconds()),
     )
     .await
     {
-        log::warn!("记录 API 反代调用统计失败 route={route}: {error}");
+        log::warn!("记录 API 反代调用统计失败 route={}: {error}", metadata.route);
     }
 }
 
@@ -6928,15 +7141,33 @@ async fn maybe_record_stream_usage_tokens(
 
 fn api_proxy_usage_metadata(
     proxy_key: &ApiProxyKey,
+    route: &str,
+    payload: &Value,
+) -> ApiProxyUsageMetadata {
+    api_proxy_usage_metadata_opt(proxy_key, None, route, payload)
+}
+
+fn api_proxy_usage_metadata_for_candidate(
+    proxy_key: &ApiProxyKey,
     candidate: &ProxyCandidate,
+    route: &str,
+    payload: &Value,
+) -> ApiProxyUsageMetadata {
+    api_proxy_usage_metadata_opt(proxy_key, Some(candidate), route, payload)
+}
+
+fn api_proxy_usage_metadata_opt(
+    proxy_key: &ApiProxyKey,
+    candidate: Option<&ProxyCandidate>,
     route: &str,
     payload: &Value,
 ) -> ApiProxyUsageMetadata {
     ApiProxyUsageMetadata {
         key_id: Some(proxy_key.id.clone()),
         key_label: Some(proxy_key.label.clone()),
-        account_key: Some(candidate.account_key.clone()),
-        is_chatgpt: matches!(candidate.source_kind, AccountSourceKind::Chatgpt),
+        account_key: candidate.map(|c| c.account_key.clone()),
+        is_chatgpt: candidate
+            .is_some_and(|c| matches!(c.source_kind, AccountSourceKind::Chatgpt)),
         model: api_proxy_usage_model_from_payload(payload),
         route: route.to_string(),
         reasoning_effort: api_proxy_reasoning_effort_from_payload(payload),
@@ -9564,6 +9795,7 @@ async fn update_proxy_error(context: &ProxyContext, error: Option<String>) {
 fn snapshot_handle_state(handle: &ApiProxyRuntimeHandle) -> ApiProxyHandleState {
     ApiProxyHandleState {
         port: handle.port,
+        agy_port: handle.agy_port,
         api_keys: handle.api_keys.clone(),
         task_finished: handle.task.is_finished(),
         shared: handle.shared.clone(),
@@ -9586,6 +9818,8 @@ async fn status_from_handle_state(handle: ApiProxyHandleState) -> ApiProxyStatus
             active_account_key: snapshot.active_account_key,
             active_account_id: snapshot.active_account_id,
             active_account_label: snapshot.active_account_label,
+            agy_installed: false,
+            agy_base_url: None,
             last_error: snapshot.last_error,
         })
     } else {
@@ -9602,6 +9836,8 @@ async fn status_from_handle_state(handle: ApiProxyHandleState) -> ApiProxyStatus
             active_account_key: snapshot.active_account_key,
             active_account_id: snapshot.active_account_id,
             active_account_label: snapshot.active_account_label,
+            agy_installed: handle.agy_port.is_some(),
+            agy_base_url: handle.agy_port.map(proxy_base_url),
             last_error: snapshot.last_error,
         })
     }
@@ -9621,13 +9857,17 @@ fn stopped_status(api_key: Option<String>, last_error: Option<String>) -> ApiPro
         active_account_key: None,
         active_account_id: None,
         active_account_label: None,
+        agy_installed: false,
+        agy_base_url: None,
         last_error,
     })
 }
 
 fn enrich_codex_proxy_status(mut status: ApiProxyStatus) -> ApiProxyStatus {
-    if let Ok(binding) = profile_files::codex_proxy_binding_state(status.base_url.as_deref()) {
-        status.codex_proxy_bound = binding.bound;
+    let expected = status.agy_base_url.as_deref().or(status.base_url.as_deref());
+    if let Ok(binding) = profile_files::codex_proxy_binding_state(expected) {
+        status.codex_proxy_bound = binding.bound
+            || (status.base_url.is_some() && binding.current_base_url == status.base_url);
         status.codex_proxy_restore_available = binding.restore_available;
         status.codex_proxy_base_url = binding.current_base_url;
         status.codex_proxy_config_path = binding.config_path;
@@ -10216,7 +10456,7 @@ mod tests {
             ),
             api_keys: Arc::new(RwLock::new(Vec::new())),
             upstream_base_url: "https://chatgpt.com/backend-api/codex".to_string(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::new().into(),
             shared: Arc::new(tokio::sync::Mutex::new(ApiProxyRuntimeSnapshot::default())),
             request_body_limit_bytes: DEFAULT_PROXY_REQUEST_BODY_LIMIT_BYTES,
         };
@@ -10477,6 +10717,9 @@ mod tests {
         assert_eq!(
             models,
             vec![
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
                 "gpt-6-astra",
                 "gpt-6.1-sol",
                 "gpt-6.1-terra",
@@ -10490,6 +10733,8 @@ mod tests {
                 "gpt-image-2",
                 "gpt-image-2.5-sunburst",
                 "gpt-image-2.5-flare",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
             ]
         );
     }
@@ -10532,9 +10777,9 @@ mod tests {
 
         assert!(disabled.contains("gpt-5.4"));
         assert!(disabled.contains("gpt-image-2"));
-        assert!(!visible.contains(&"gpt-5.4"));
-        assert!(!visible.contains(&"gpt-image-2"));
-        assert!(visible.contains(&"gpt-5.5"));
+        assert!(!visible.contains(&"gpt-5.4".into()));
+        assert!(!visible.contains(&"gpt-image-2".into()));
+        assert!(visible.contains(&"gpt-5.5".into()));
     }
 
     #[test]
@@ -11677,11 +11922,11 @@ mod tests {
         );
 
         assert_eq!(
-            super::upstream_codex_client_identity(&headers, true),
-            ("0.159.0", "codex_cli_rs/0.159.0")
+            super::client_identity::snapshot().headers(&headers, true),
+            super::client_identity::snapshot().pair()
         );
         assert_eq!(
-            super::upstream_codex_client_identity(&headers, false),
+            super::client_identity::snapshot().headers(&headers, false),
             ("0.125.0", "codex_cli_rs/0.125.0")
         );
         assert!(super::payload_uses_responses_lite(

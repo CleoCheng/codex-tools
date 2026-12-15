@@ -96,8 +96,8 @@ fn chat_anthropic_and_websocket_use_sol_6_1_lite_transport() {
     headers.insert("version", HeaderValue::from_static("0.155.1"));
     headers.insert("user-agent", HeaderValue::from_static("old-client"));
     assert_eq!(
-        upstream_codex_client_identity(&headers, true),
-        ("0.159.0", "codex_cli_rs/0.159.0")
+        client_identity::snapshot().headers(&headers, true),
+        client_identity::snapshot().pair()
     );
 }
 
