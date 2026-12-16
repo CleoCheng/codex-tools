@@ -31,6 +31,21 @@ export function FingerprintSettings({
           }
         />
       </div>
+      <div className="settingRow settingRowCompact warmupSettingsRow">
+        <div className="settingMeta">
+          <strong>{copy.settings.fingerprint.fallbackModelsLabel}</strong>
+        </div>
+        <FingerprintModelPicker
+          allowEmpty
+          selectedModels={settings.fingerprintFallbackModels}
+          options={fingerprintProbeModelOptions}
+          disabled={savingSettings}
+          locale={locale}
+          onChange={(models) =>
+            onUpdateSettings({ fingerprintFallbackModels: models })
+          }
+        />
+      </div>
     </div>
   );
 }

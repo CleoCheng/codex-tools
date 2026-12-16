@@ -12,6 +12,7 @@ type Props = {
   disabled?: boolean;
   locale: string;
   compact?: boolean;
+  allowEmpty?: boolean;
   onChange: (models: string[]) => void;
 };
 
@@ -30,16 +31,17 @@ export function FingerprintModelPicker({
   disabled = false,
   locale,
   compact = false,
+  allowEmpty = false,
   onChange,
 }: Props) {
   const text = getUiCopy(locale);
   const [customInput, setCustomInput] = useState("");
   const activeModels = useMemo(
     () =>
-      selectedModels.length > 0
+      allowEmpty || selectedModels.length > 0
         ? selectedModels
         : [...DEFAULT_FINGERPRINT_PROBE_MODELS],
-    [selectedModels],
+    [allowEmpty, selectedModels],
   );
   const selectedSet = useMemo(() => new Set(activeModels), [activeModels]);
 
@@ -71,7 +73,7 @@ export function FingerprintModelPicker({
       onChange([...activeModels, modelId]);
       return;
     }
-    if (activeModels.length <= 1) return;
+    if (!allowEmpty && activeModels.length <= 1) return;
     onChange(activeModels.filter((item) => item !== modelId));
   };
 
@@ -95,7 +97,9 @@ export function FingerprintModelPicker({
               <input
                 type="checkbox"
                 checked={checked}
-                disabled={disabled || (checked && activeModels.length <= 1)}
+                disabled={
+                  disabled || (!allowEmpty && checked && activeModels.length <= 1)
+                }
                 onChange={(event) =>
                   toggleModel(option.id, event.currentTarget.checked)
                 }
@@ -133,15 +137,28 @@ export function FingerprintModelPicker({
         >
           {text.fingerprintAddModel}
         </button>
-        {!isDefaultSelection(activeModels) && (
-          <button
-            type="button"
-            className="ghost fingerprintModelActionButton"
-            disabled={disabled}
-            onClick={() => onChange([...DEFAULT_FINGERPRINT_PROBE_MODELS])}
-          >
-            {text.fingerprintResetDefault}
-          </button>
+        {allowEmpty ? (
+          activeModels.length > 0 && (
+            <button
+              type="button"
+              className="ghost fingerprintModelActionButton"
+              disabled={disabled}
+              onClick={() => onChange([])}
+            >
+              {text.fingerprintClearModels}
+            </button>
+          )
+        ) : (
+          !isDefaultSelection(activeModels) && (
+            <button
+              type="button"
+              className="ghost fingerprintModelActionButton"
+              disabled={disabled}
+              onClick={() => onChange([...DEFAULT_FINGERPRINT_PROBE_MODELS])}
+            >
+              {text.fingerprintResetDefault}
+            </button>
+          )
         )}
       </div>
     </div>

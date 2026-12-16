@@ -523,6 +523,7 @@ export type AppSettings = {
   codexAnalyticsWeeklyBudgetUsd: number | null;
   remoteServers: RemoteServerConfig[];
   fingerprintProbeModels: string[];
+  fingerprintFallbackModels: string[];
   accountFingerprints: Record<string, AccountFingerprintSummary>;
   locale: AppLocale;
   skippedUpdateVersion: string | null;
@@ -533,6 +534,8 @@ export type ModelFingerprintProbe = {
   targetModel: string;
   effort: string;
   degraded: boolean;
+  uncertain?: boolean;
+  fallbackMatched?: boolean;
   skipped?: boolean;
   detectedModel: string;
   detectedModelId: string;
@@ -548,6 +551,8 @@ export type ModelFingerprintProbe = {
 
 export type AccountFingerprintSummary = {
   degraded: boolean;
+  uncertain?: boolean;
+  fallbackMatched?: boolean;
   targetModel: string;
   detectedModel: string;
   detectedModelId: string;

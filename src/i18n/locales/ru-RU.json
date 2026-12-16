@@ -540,7 +540,8 @@
       "endTime": "Окончание дня"
     },
     "fingerprint": {
-      "modelsLabel": "Модели проверки"
+      "modelsLabel": "Модели проверки",
+      "fallbackModelsLabel": "Резервные модели (не отключать)"
     },
     "launchCodexAfterSwitch": {
       "label": "Запускать Codex после переключения",

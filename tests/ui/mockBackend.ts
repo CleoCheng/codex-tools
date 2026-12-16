@@ -240,7 +240,7 @@ export function installPreviewBackend() {
           if (account.sourceKind !== "chatgpt") continue;
           const probes = configuredModels.map((model, index) => ({
             targetModel: model,
-            effort: "xhigh",
+            effort: "low",
             degraded: false,
             detectedModel: model,
             detectedModelId: model,

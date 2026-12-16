@@ -714,6 +714,18 @@ pub(crate) fn normalize_fingerprint_probe_models(models: Vec<String>) -> Vec<Str
     normalized
 }
 
+pub(crate) fn normalize_fingerprint_fallback_models(models: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for raw in models {
+        let model = raw.trim().to_ascii_lowercase();
+        if model.is_empty() || normalized.contains(&model) {
+            continue;
+        }
+        normalized.push(model);
+    }
+    normalized
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum EditorAppId {
@@ -828,6 +840,8 @@ pub(crate) struct AppSettings {
     #[serde(default = "default_fingerprint_probe_models")]
     pub(crate) fingerprint_probe_models: Vec<String>,
     #[serde(default)]
+    pub(crate) fingerprint_fallback_models: Vec<String>,
+    #[serde(default)]
     pub(crate) account_fingerprints: HashMap<String, AccountFingerprintSummary>,
 }
 
@@ -880,6 +894,7 @@ impl Default for AppSettings {
             skipped_update_version: None,
             auto_silent_update: default_auto_silent_update(),
             fingerprint_probe_models: default_fingerprint_probe_models(),
+            fingerprint_fallback_models: Vec::new(),
             account_fingerprints: HashMap::new(),
         }
     }
@@ -929,6 +944,7 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) skipped_update_version: Option<Option<String>>,
     pub(crate) auto_silent_update: Option<bool>,
     pub(crate) fingerprint_probe_models: Option<Vec<String>>,
+    pub(crate) fingerprint_fallback_models: Option<Vec<String>>,
     pub(crate) account_fingerprints: Option<HashMap<String, AccountFingerprintSummary>>,
 }
 
@@ -938,6 +954,10 @@ pub(crate) struct ModelFingerprintProbe {
     pub(crate) target_model: String,
     pub(crate) effort: String,
     pub(crate) degraded: bool,
+    #[serde(default)]
+    pub(crate) uncertain: bool,
+    #[serde(default)]
+    pub(crate) fallback_matched: bool,
     #[serde(default)]
     pub(crate) skipped: bool,
     pub(crate) detected_model: String,
@@ -956,6 +976,10 @@ pub(crate) struct ModelFingerprintProbe {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountFingerprintSummary {
     pub(crate) degraded: bool,
+    #[serde(default)]
+    pub(crate) uncertain: bool,
+    #[serde(default)]
+    pub(crate) fallback_matched: bool,
     pub(crate) target_model: String,
     pub(crate) detected_model: String,
     pub(crate) detected_model_id: String,
@@ -993,6 +1017,17 @@ impl AccountFingerprintSummary {
                 .into_iter()
                 .flatten()
                 .collect()
+        }
+    }
+
+    pub(crate) fn has_blocking_degradation(&self) -> bool {
+        let probes = self.resolved_probes();
+        if !probes.is_empty() {
+            probes
+                .iter()
+                .any(|probe| !probe.skipped && probe.degraded && !probe.fallback_matched)
+        } else {
+            self.degraded && !self.fallback_matched
         }
     }
 }
@@ -1834,9 +1869,18 @@ mod tests {
         assert!(AppSettings::default().auto_silent_update);
         assert!(parsed.auto_silent_update);
         let patch: AppSettingsPatch = serde_json::from_value(json!({
-            "autoSilentUpdate": false
+            "autoSilentUpdate": false,
+            "fingerprintFallbackModels": [" GPT-6.2-Astra ", "", "gpt-6.2-astra"]
         }))
         .unwrap();
         assert_eq!(patch.auto_silent_update, Some(false));
+        assert!(AppSettings::default().fingerprint_fallback_models.is_empty());
+        assert_eq!(
+            super::normalize_fingerprint_fallback_models(
+                patch.fingerprint_fallback_models.unwrap()
+            ),
+            vec!["gpt-6.2-astra".to_string()]
+        );
+        assert!(super::normalize_fingerprint_fallback_models(vec!["  ".to_string()]).is_empty());
     }
 }

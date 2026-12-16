@@ -563,6 +563,7 @@ export type MessageCatalog = {
     };
     fingerprint: {
       modelsLabel: string;
+      fallbackModelsLabel: string;
     };
     launchCodexAfterSwitch: {
       label: string;

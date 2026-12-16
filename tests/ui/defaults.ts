@@ -39,6 +39,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   codexAnalyticsWeeklyBudgetUsd: null,
   remoteServers: [],
   fingerprintProbeModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
+  fingerprintFallbackModels: [],
   accountFingerprints: {},
   locale: "zh-CN",
   skippedUpdateVersion: null,

@@ -540,7 +540,8 @@
       "endTime": "每日结束"
     },
     "fingerprint": {
-      "modelsLabel": "检测模型"
+      "modelsLabel": "检测模型",
+      "fallbackModelsLabel": "兜底模型（不停用）"
     },
     "launchCodexAfterSwitch": {
       "label": "切换后启动 Codex",

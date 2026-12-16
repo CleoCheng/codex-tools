@@ -73,7 +73,10 @@ export function useAccountsWorkspace(props: AccountsGridProps) {
               : statusFilter === "degraded"
                 ? fp?.degraded === true
                 : statusFilter === "normal"
-                  ? fp !== undefined && fp.degraded === false && !fp.error
+                  ? fp !== undefined &&
+                    fp.degraded === false &&
+                    !fp.uncertain &&
+                    !fp.error
                   : accountStatus(account) === statusFilter);
       return (
         (!search || haystack.includes(search)) &&

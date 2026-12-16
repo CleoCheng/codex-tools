@@ -43,11 +43,17 @@ export function AccountsView({
     onDelete: (account) => void c.onDelete(account),
     accountFingerprints: c.settings.accountFingerprints,
     fingerprintProbeModels: c.settings.fingerprintProbeModels,
+    fingerprintFallbackModels: c.settings.fingerprintFallbackModels,
     fingerprintProbeModelOptions: c.fingerprintProbeModelOptions,
     savingFingerprintModels: c.savingSettings,
     onUpdateFingerprintProbeModels: (models) =>
       void c.updateSettings(
         { fingerprintProbeModels: models },
+        { keepInteractive: true },
+      ),
+    onUpdateFingerprintFallbackModels: (models) =>
+      void c.updateSettings(
+        { fingerprintFallbackModels: models },
         { keepInteractive: true },
       ),
     probingAccountKeys: c.probingAccountKeys,

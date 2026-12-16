@@ -540,7 +540,8 @@
       "endTime": "終了時刻"
     },
     "fingerprint": {
-      "modelsLabel": "検出モデル"
+      "modelsLabel": "検出モデル",
+      "fallbackModelsLabel": "フォールバックモデル（無効化しない）"
     },
     "launchCodexAfterSwitch": {
       "label": "切替後に Codex を起動",

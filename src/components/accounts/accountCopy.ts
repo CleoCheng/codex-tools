@@ -98,6 +98,8 @@ export function getUiCopy(locale: string): UiCopy {
       stateDisabled: "已停用",
       fingerprintNormal: "未降智",
       fingerprintDegraded: "已降智",
+      fingerprintFallback: "兜底",
+      fingerprintUncertain: "置信度不足",
       fingerprintUntested: "测指纹",
       fingerprintSkipped: "已跳过",
       fingerprintProbing: "检测中...",
@@ -111,11 +113,14 @@ export function getUiCopy(locale: string): UiCopy {
       fingerprintCheckedAt: "检测时间",
       fingerprintCheckedPrefix: "测于",
       fingerprintEmpty: (models) =>
-        `尚未检测：${models.map((m) => shortModelTag(m) || m).join(" / ")} (xhigh)`,
+        `尚未检测：${models.map((m) => shortModelTag(m) || m).join(" / ")} (low)`,
       fingerprintConfigureModels: "配置模型",
+      fingerprintProbeModelsLabel: "检测模型",
+      fingerprintFallbackModelsLabel: "兜底模型（不停用）",
       fingerprintCustomModelPlaceholder: "自定义模型 ID",
       fingerprintAddModel: "添加",
       fingerprintResetDefault: "恢复默认",
+      fingerprintClearModels: "清空",
       fingerprintNotInBank: "未内置",
       fingerprintNextRecovery: "下次恢复探针",
       fingerprintAutoDisabledHint:
@@ -176,6 +181,8 @@ export function getUiCopy(locale: string): UiCopy {
     stateDisabled: "Disabled",
     fingerprintNormal: "Normal",
     fingerprintDegraded: "Degraded",
+    fingerprintFallback: "Fallback",
+    fingerprintUncertain: "Uncertain",
     fingerprintUntested: "Probe",
     fingerprintSkipped: "Skipped",
     fingerprintProbing: "Probing...",
@@ -189,11 +196,14 @@ export function getUiCopy(locale: string): UiCopy {
     fingerprintCheckedAt: "Checked at",
     fingerprintCheckedPrefix: "Checked",
     fingerprintEmpty: (models) =>
-      `Not probed yet: ${models.map((m) => shortModelTag(m) || m).join(" / ")} (xhigh)`,
+      `Not probed yet: ${models.map((m) => shortModelTag(m) || m).join(" / ")} (low)`,
     fingerprintConfigureModels: "Models",
+    fingerprintProbeModelsLabel: "Probe models",
+    fingerprintFallbackModelsLabel: "Fallback models (keep enabled)",
     fingerprintCustomModelPlaceholder: "Custom model ID",
     fingerprintAddModel: "Add",
     fingerprintResetDefault: "Reset",
+    fingerprintClearModels: "Clear",
     fingerprintNotInBank: "No bank",
     fingerprintNextRecovery: "Next recovery probe",
     fingerprintAutoDisabledHint:
@@ -213,6 +223,8 @@ export function statusLabel(status: AccountStatus, text: UiCopy): string {
 export type FingerprintBadgeTone =
   | "isNormal"
   | "isDegraded"
+  | "isFallback"
+  | "isUncertain"
   | "isError"
   | "isUntested";
 
@@ -232,10 +244,10 @@ export type FingerprintBadgeView =
     }
   | {
       kind: "combined";
-      tone: "isDegraded";
+      tone: "isDegraded" | "isFallback";
       text: string;
       checkedAtText: string | null;
-      buttonTone: "isDegraded";
+      buttonTone: "isDegraded" | "isFallback";
     }
   | {
       kind: "twoLine";
@@ -304,9 +316,18 @@ function resolveProbeLine(
       return {
         probeLabel: label,
         text: `${label}->${detectedTag}`,
-        tone: "isDegraded",
+        tone: probe.fallbackMatched ? "isFallback" : "isDegraded",
         detectedTag,
         degraded: true,
+      };
+    }
+    if (probe.uncertain) {
+      return {
+        probeLabel: label,
+        text: `${label}~${detectedTag}?`,
+        tone: "isUncertain",
+        detectedTag,
+        degraded: false,
       };
     }
     return {
@@ -367,21 +388,24 @@ export function resolveFingerprintBadgeView(
       resolveProbeLine(probe, probe.targetModel, text),
     );
     const firstTag = resolvedLines[0].detectedTag;
+    const firstTone = resolvedLines[0].tone;
     if (
       firstTag &&
+      (firstTone === "isDegraded" || firstTone === "isFallback") &&
       resolvedLines.every(
         (line) =>
           line.degraded &&
+          line.tone === firstTone &&
           line.detectedTag &&
           line.detectedTag.toLowerCase() === firstTag.toLowerCase(),
       )
     ) {
       return {
         kind: "combined",
-        tone: "isDegraded",
+        tone: firstTone,
         text: `${resolvedLines.map((line) => line.probeLabel).join("、")}->${firstTag}`,
         checkedAtText,
-        buttonTone: "isDegraded",
+        buttonTone: firstTone,
       };
     }
     const buttonTone: FingerprintBadgeTone = resolvedLines.every(
@@ -392,7 +416,11 @@ export function resolveFingerprintBadgeView(
         ? "isDegraded"
         : resolvedLines.some((line) => line.tone === "isError")
           ? "isError"
-          : "isUntested";
+          : resolvedLines.some((line) => line.tone === "isFallback")
+            ? "isFallback"
+            : resolvedLines.some((line) => line.tone === "isUncertain")
+              ? "isUncertain"
+              : "isUntested";
     return {
       kind: "twoLine",
       lines: resolvedLines.map(({ probeLabel, text: lineText, tone }) => ({
@@ -411,12 +439,23 @@ export function resolveFingerprintBadgeView(
   if (legacyTag) {
     if (fingerprint.degraded) {
       const targetTag = shortModelTag(fingerprint.targetModel) || "6.1sol";
+      const tone = fingerprint.fallbackMatched ? "isFallback" : "isDegraded";
       return {
         kind: "single",
-        tone: "isDegraded",
+        tone,
         text: `${targetTag}->${legacyTag}`,
         checkedAtText,
-        buttonTone: "isDegraded",
+        buttonTone: tone,
+      };
+    }
+    if (fingerprint.uncertain) {
+      const targetTag = shortModelTag(fingerprint.targetModel) || "6.1sol";
+      return {
+        kind: "single",
+        tone: "isUncertain",
+        text: `${targetTag}~${legacyTag}?`,
+        checkedAtText,
+        buttonTone: "isUncertain",
       };
     }
     return {
@@ -479,8 +518,12 @@ export function formatFingerprintTooltip(
       const confidence = formatConfidence(probe.confidence);
       if (detected) {
         const statusText = probe.degraded
-          ? `${text.fingerprintDegraded} -> ${shortModelTag(detected)}`
-          : `${text.fingerprintNormal} -> ${shortModelTag(detected)}`;
+          ? probe.fallbackMatched
+            ? `${text.fingerprintFallback} -> ${shortModelTag(detected)}`
+            : `${text.fingerprintDegraded} -> ${shortModelTag(detected)}`
+          : probe.uncertain
+            ? `${text.fingerprintUncertain} (~${shortModelTag(detected)})`
+            : `${text.fingerprintNormal} -> ${shortModelTag(detected)}`;
         return `${label}: ${statusText}${confidence ? ` (${confidence})` : ""}${probe.error ? ` [${probe.error}]` : ""}`;
       }
       return `${label}: ${probe.error || text.fingerprintUntested}`;

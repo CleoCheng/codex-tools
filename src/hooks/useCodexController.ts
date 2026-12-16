@@ -128,6 +128,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   codexAnalyticsWeeklyBudgetUsd: null,
   remoteServers: [],
   fingerprintProbeModels: [...DEFAULT_FINGERPRINT_PROBE_MODELS],
+  fingerprintFallbackModels: [],
   accountFingerprints: {},
   locale: DEFAULT_LOCALE,
   skippedUpdateVersion: null,
@@ -1944,6 +1945,25 @@ export function useCodexController(
                 : `Sentinel detected model degradation on ${accountLabel} (fingerprint: ${detected}); auto-disabled it from proxy pool.`,
             });
           } else if (
+            payload.summary?.degraded &&
+            payload.summary.fallbackMatched
+          ) {
+            const detected =
+              payload.summary.detectedModel || (isZh ? "兜底模型" : "fallback model");
+            setNotice({
+              type: "info",
+              message: isZh
+                ? `降智哨兵检测到 ${accountLabel} 实测指纹为兜底模型（${detected}），按配置保持启用。`
+                : `Sentinel detected ${accountLabel} matched fallback model (${detected}); kept enabled.`,
+            });
+          } else if (payload.summary?.uncertain) {
+            setNotice({
+              type: "info",
+              message: isZh
+                ? `降智哨兵复检 ${accountLabel} 置信度不足，暂不停用该账号。`
+                : `Sentinel re-check on ${accountLabel} was inconclusive; kept enabled.`,
+            });
+          } else if (
             payload.summary &&
             !payload.summary.error &&
             !payload.summary.degraded
@@ -3247,6 +3267,8 @@ export function useCodexController(
         });
         let normalCount = 0;
         let degradedCount = 0;
+        let fallbackCount = 0;
+        let uncertainCount = 0;
         let failedCount = 0;
         let firstError: string | null = null;
         for (const key of targetKeys) {
@@ -3259,7 +3281,13 @@ export function useCodexController(
           } else if (!item) {
             failedCount += 1;
           } else if (item.degraded) {
-            degradedCount += 1;
+            if (item.fallbackMatched) {
+              fallbackCount += 1;
+            } else {
+              degradedCount += 1;
+            }
+          } else if (item.uncertain) {
+            uncertainCount += 1;
           } else {
             normalCount += 1;
           }
@@ -3270,10 +3298,17 @@ export function useCodexController(
               ? `指纹检测失败：${firstError}`
               : `Fingerprint probe failed: ${firstError}`
             : locale === "zh-CN"
-              ? `指纹检测完成：${normalCount} 个未降智，${degradedCount} 个已降智并自动停用${failedCount > 0 ? `，${failedCount} 个失败${firstError ? `（${firstError}）` : ""}` : ""}。`
-              : `Fingerprint check finished: ${normalCount} normal, ${degradedCount} degraded & disabled${failedCount > 0 ? `, ${failedCount} failed${firstError ? ` (${firstError})` : ""}` : ""}.`;
+              ? `指纹检测完成：${normalCount} 个未降智，${degradedCount} 个已降智并自动停用${fallbackCount > 0 ? `，${fallbackCount} 个命中兜底模型（保持启用）` : ""}${uncertainCount > 0 ? `，${uncertainCount} 个置信度不足（未停用）` : ""}${failedCount > 0 ? `，${failedCount} 个失败${firstError ? `（${firstError}）` : ""}` : ""}。`
+              : `Fingerprint check finished: ${normalCount} normal, ${degradedCount} degraded & disabled${fallbackCount > 0 ? `, ${fallbackCount} fallback-allowed` : ""}${uncertainCount > 0 ? `, ${uncertainCount} uncertain (kept enabled)` : ""}${failedCount > 0 ? `, ${failedCount} failed${firstError ? ` (${firstError})` : ""}` : ""}.`;
         setNotice({
-          type: failedCount > 0 && normalCount === 0 && degradedCount === 0 ? "error" : "ok",
+          type:
+            failedCount > 0 &&
+            normalCount === 0 &&
+            degradedCount === 0 &&
+            fallbackCount === 0 &&
+            uncertainCount === 0
+              ? "error"
+              : "ok",
           message,
         });
       } catch (error) {

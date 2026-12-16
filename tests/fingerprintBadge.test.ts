@@ -378,3 +378,146 @@ test("resolveFingerprintBadgeView handles configurable single and multi-model pr
   assert.match(tooltip, /6\.3astra \(xhigh\): 未降智 -> 6\.3astra/);
   assert.match(tooltip, /6\.2sol \(xhigh\): 未降智 -> 6\.2sol/);
 });
+
+test("resolveFingerprintBadgeView distinguishes fallback-matched and uncertain probes", () => {
+  const text = getUiCopy("zh-CN");
+  const expectedTime = `测于 ${formatShortDateTime(1795200000)}`;
+
+  const fallbackAndNormal = makeSummary({
+    degraded: true,
+    fallbackMatched: true,
+    targetModel: "6.3astra/6.2sol",
+    detectedModel: "gpt-6.2-astra",
+    detectedModelId: "gpt-6.2-astra",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        effort: "low",
+        degraded: true,
+        fallbackMatched: true,
+        detectedModel: "gpt-6.2-astra",
+        detectedModelId: "gpt-6.2-astra",
+        confidence: 0.96,
+      }),
+      makeProbe({
+        targetModel: "gpt-6.2-sol",
+        effort: "low",
+        degraded: false,
+        detectedModel: "gpt-6.2-sol",
+        detectedModelId: "gpt-6.2-sol",
+        confidence: 0.99,
+      }),
+    ],
+  });
+  assert.deepEqual(resolveFingerprintBadgeView(fallbackAndNormal, text), {
+    kind: "twoLine",
+    buttonTone: "isFallback",
+    checkedAtText: expectedTime,
+    lines: [
+      { probeLabel: "6.3astra", text: "6.3astra->6.2astra", tone: "isFallback" },
+      { probeLabel: "6.2sol", text: "6.2sol 未降智", tone: "isNormal" },
+    ],
+  });
+  const fallbackTooltip = formatFingerprintTooltip(fallbackAndNormal, text);
+  assert.match(fallbackTooltip, /6\.3astra \(low\): 兜底 -> 6\.2astra/);
+
+  const bothFallbackCombined = makeSummary({
+    degraded: true,
+    fallbackMatched: true,
+    targetModel: "6.3astra/6.2sol",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        effort: "low",
+        degraded: true,
+        fallbackMatched: true,
+        detectedModel: "gpt-6.2-astra",
+        detectedModelId: "gpt-6.2-astra",
+      }),
+      makeProbe({
+        targetModel: "gpt-6.2-sol",
+        effort: "low",
+        degraded: true,
+        fallbackMatched: true,
+        detectedModel: "gpt-6.2-astra",
+        detectedModelId: "gpt-6.2-astra",
+      }),
+    ],
+  });
+  assert.deepEqual(resolveFingerprintBadgeView(bothFallbackCombined, text), {
+    kind: "combined",
+    tone: "isFallback",
+    text: "6.3astra、6.2sol->6.2astra",
+    checkedAtText: expectedTime,
+    buttonTone: "isFallback",
+  });
+
+  const uncertainSummary = makeSummary({
+    degraded: false,
+    uncertain: true,
+    targetModel: "6.3astra/6.2sol",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        effort: "low",
+        degraded: false,
+        uncertain: true,
+        detectedModel: "gpt-6.2-astra",
+        detectedModelId: "gpt-6.2-astra",
+        confidence: 0.52,
+      }),
+      makeProbe({
+        targetModel: "gpt-6.2-sol",
+        effort: "low",
+        degraded: false,
+        detectedModel: "gpt-6.2-sol",
+        detectedModelId: "gpt-6.2-sol",
+        confidence: 0.99,
+      }),
+    ],
+  });
+  assert.deepEqual(resolveFingerprintBadgeView(uncertainSummary, text), {
+    kind: "twoLine",
+    buttonTone: "isUncertain",
+    checkedAtText: expectedTime,
+    lines: [
+      { probeLabel: "6.3astra", text: "6.3astra~6.2astra?", tone: "isUncertain" },
+      { probeLabel: "6.2sol", text: "6.2sol 未降智", tone: "isNormal" },
+    ],
+  });
+  const uncertainTooltip = formatFingerprintTooltip(uncertainSummary, text);
+  assert.match(uncertainTooltip, /6\.3astra \(low\): 置信度不足 \(~6\.2astra\)/);
+
+  const mixedBlockingAndFallback = makeSummary({
+    degraded: true,
+    fallbackMatched: false,
+    targetModel: "6.3astra/6.2sol",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        effort: "low",
+        degraded: true,
+        fallbackMatched: true,
+        detectedModel: "gpt-6.2-astra",
+        detectedModelId: "gpt-6.2-astra",
+      }),
+      makeProbe({
+        targetModel: "gpt-6.2-sol",
+        effort: "low",
+        degraded: true,
+        fallbackMatched: false,
+        detectedModel: "gpt-5.6-luna",
+        detectedModelId: "gpt-5.6-luna",
+      }),
+    ],
+  });
+  assert.deepEqual(resolveFingerprintBadgeView(mixedBlockingAndFallback, text), {
+    kind: "twoLine",
+    buttonTone: "isDegraded",
+    checkedAtText: expectedTime,
+    lines: [
+      { probeLabel: "6.3astra", text: "6.3astra->6.2astra", tone: "isFallback" },
+      { probeLabel: "6.2sol", text: "6.2sol->5.6luna", tone: "isDegraded" },
+    ],
+  });
+});

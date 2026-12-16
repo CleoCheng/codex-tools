@@ -540,7 +540,8 @@
       "endTime": "Daily end"
     },
     "fingerprint": {
-      "modelsLabel": "Probe models"
+      "modelsLabel": "Probe models",
+      "fallbackModelsLabel": "Fallback models (keep enabled)"
     },
     "launchCodexAfterSwitch": {
       "label": "Launch Codex after switch",

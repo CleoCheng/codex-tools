@@ -47,6 +47,7 @@ export function ClassicAccountDetail({
     actions.fingerprintProbeModels && actions.fingerprintProbeModels.length > 0
       ? actions.fingerprintProbeModels
       : [...DEFAULT_FINGERPRINT_PROBE_MODELS];
+  const configuredFallbackModels = actions.fingerprintFallbackModels ?? [];
 
   const selectedFingerprint = selectedRow
     ? actions.accountFingerprints?.[selectedRow.account.accountKey]
@@ -121,8 +122,12 @@ export function ClassicAccountDetail({
                           selectedFingerprint.detectedModel ||
                           selectedFingerprint.detectedModelId
                             ? selectedFingerprint.degraded
-                              ? "isDegraded"
-                              : "isNormal"
+                              ? selectedFingerprint.fallbackMatched
+                                ? "isFallback"
+                                : "isDegraded"
+                              : selectedFingerprint.uncertain
+                                ? "isUncertain"
+                                : "isNormal"
                             : selectedFingerprint.error
                               ? "isError"
                               : ""
@@ -146,8 +151,12 @@ export function ClassicAccountDetail({
                           ? "isDegraded"
                           : probeDetected
                             ? probe.degraded
-                              ? "isDegraded"
-                              : "isNormal"
+                              ? probe.fallbackMatched
+                                ? "isFallback"
+                                : "isDegraded"
+                              : probe.uncertain
+                                ? "isUncertain"
+                                : "isNormal"
                             : probe.error
                               ? "isError"
                               : "";
@@ -155,11 +164,21 @@ export function ClassicAccountDetail({
                         if (probe.skipped) {
                           parts.push(text.fingerprintSkipped);
                         } else if (probeDetected) {
-                          parts.push(
-                            probe.degraded
-                              ? `-> ${probeDetected}`
-                              : `${text.fingerprintNormal} · ${probeDetected}`,
-                          );
+                          if (probe.degraded) {
+                            parts.push(
+                              probe.fallbackMatched
+                                ? `-> ${probeDetected} (${text.fingerprintFallback})`
+                                : `-> ${probeDetected}`,
+                            );
+                          } else if (probe.uncertain) {
+                            parts.push(
+                              `~${probeDetected} (${text.fingerprintUncertain})`,
+                            );
+                          } else {
+                            parts.push(
+                              `${text.fingerprintNormal} · ${probeDetected}`,
+                            );
+                          }
                         } else if (probe.error) {
                           parts.push(probe.error);
                         } else {
@@ -243,11 +262,13 @@ export function ClassicAccountDetail({
                       {selectedFingerprint.error}
                     </p>
                   )}
-                  {selectedFingerprint.degraded && !selectedRow.account.apiProxyEnabled && (
-                    <p className="fingerprintDetailNote isDegraded">
-                      {text.fingerprintAutoDisabledHint}
-                    </p>
-                  )}
+                  {selectedFingerprint.degraded &&
+                    !selectedFingerprint.fallbackMatched &&
+                    !selectedRow.account.apiProxyEnabled && (
+                      <p className="fingerprintDetailNote isDegraded">
+                        {text.fingerprintAutoDisabledHint}
+                      </p>
+                    )}
                 </>
               ) : (
                 <p className="fingerprintDetailNote">
@@ -272,7 +293,8 @@ export function ClassicAccountDetail({
                     ? text.fingerprintProbing
                     : text.fingerprintAction}
                 </button>
-                {actions.onUpdateFingerprintProbeModels && (
+                {(actions.onUpdateFingerprintProbeModels ||
+                  actions.onUpdateFingerprintFallbackModels) && (
                   <button
                     type="button"
                     className={`ghost fingerprintDetailProbeButton${configuringFingerprintModels ? " isActive" : ""}`}
@@ -287,15 +309,41 @@ export function ClassicAccountDetail({
               </div>
 
               {configuringFingerprintModels &&
-                actions.onUpdateFingerprintProbeModels && (
-                  <FingerprintModelPicker
-                    compact
-                    selectedModels={configuredProbeModels}
-                    options={actions.fingerprintProbeModelOptions}
-                    disabled={Boolean(actions.savingFingerprintModels)}
-                    locale={locale}
-                    onChange={actions.onUpdateFingerprintProbeModels}
-                  />
+                (actions.onUpdateFingerprintProbeModels ||
+                  actions.onUpdateFingerprintFallbackModels) && (
+                  <div className="fingerprintModelConfigStack">
+                    {actions.onUpdateFingerprintProbeModels && (
+                      <div className="fingerprintModelConfigGroup">
+                        <span className="fingerprintModelConfigLabel">
+                          {text.fingerprintProbeModelsLabel}
+                        </span>
+                        <FingerprintModelPicker
+                          compact
+                          selectedModels={configuredProbeModels}
+                          options={actions.fingerprintProbeModelOptions}
+                          disabled={Boolean(actions.savingFingerprintModels)}
+                          locale={locale}
+                          onChange={actions.onUpdateFingerprintProbeModels}
+                        />
+                      </div>
+                    )}
+                    {actions.onUpdateFingerprintFallbackModels && (
+                      <div className="fingerprintModelConfigGroup">
+                        <span className="fingerprintModelConfigLabel">
+                          {text.fingerprintFallbackModelsLabel}
+                        </span>
+                        <FingerprintModelPicker
+                          compact
+                          allowEmpty
+                          selectedModels={configuredFallbackModels}
+                          options={actions.fingerprintProbeModelOptions}
+                          disabled={Boolean(actions.savingFingerprintModels)}
+                          locale={locale}
+                          onChange={actions.onUpdateFingerprintFallbackModels}
+                        />
+                      </div>
+                    )}
+                  </div>
                 )}
             </section>
           )}

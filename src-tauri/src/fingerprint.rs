@@ -22,6 +22,7 @@ use crate::account_service;
 use crate::auth;
 use crate::auto_switch;
 use crate::models::default_fingerprint_probe_models;
+use crate::models::normalize_fingerprint_fallback_models;
 use crate::models::normalize_fingerprint_probe_models;
 use crate::models::AccountFingerprintProgressEvent;
 use crate::models::AccountFingerprintSummary;
@@ -45,13 +46,17 @@ use crate::utils::truncate_for_error;
 const DETECTOR_BYTES: &[u8] = include_bytes!("fingerprint_data/shared_detector.bin");
 const BANK_META_JSON: &str = include_str!("fingerprint_data/bank_meta.json");
 
-pub(crate) const PROBE_REASONING_EFFORT: &str = "xhigh";
+pub(crate) const PROBE_REASONING_EFFORT: &str = "low";
 pub(crate) const ACCOUNT_FINGERPRINT_PROGRESS_EVENT: &str = "account-fingerprint-progress";
 
 const PROBE_SAMPLE_COUNT: usize = 3;
+const PROBE_EXTRA_SAMPLE_COUNT: usize = 2;
 const FAST_PATH_MIN_SAMPLES: usize = 2;
 const FAST_PATH_MIN_SCORE: f64 = 3.0;
 const FAST_PATH_MIN_MARGIN: f64 = 1.5;
+const DEGRADED_MIN_CONFIDENCE: f64 = 0.85;
+const DEGRADED_MIN_MARGIN_CALIBRATED: f64 = 0.35;
+const DEGRADED_MIN_MARGIN_UNCALIBRATED: f64 = 0.50;
 const PROBE_ACCOUNT_CONCURRENCY: usize = 4;
 const PROBE_ATTEMPT_TIMEOUT_SECS: u64 = 150;
 const PROBE_MAX_ATTEMPTS: usize = 3;
@@ -1367,6 +1372,33 @@ pub(crate) fn is_model_degraded(
     id != target || bad_display
 }
 
+fn is_verdict_confident(top: &ModelScore, runner_up: Option<&ModelScore>) -> bool {
+    let margin = runner_up.map(|r| top.score - r.score);
+    if let Some(prob) = top.probability {
+        prob >= DEGRADED_MIN_CONFIDENCE
+            && margin.is_none_or(|m| m >= DEGRADED_MIN_MARGIN_CALIBRATED)
+    } else {
+        margin.is_some_and(|m| m >= DEGRADED_MIN_MARGIN_UNCALIBRATED)
+    }
+}
+
+pub(crate) fn is_fallback_model(detected_model_id: &str, fallback_models: &[String]) -> bool {
+    if fallback_models.is_empty() {
+        return false;
+    }
+    let detected = proxy_service::normalize_model_for_fingerprint(detected_model_id);
+    if detected.is_empty() {
+        return false;
+    }
+    fallback_models.iter().any(|candidate| {
+        let normalized = proxy_service::normalize_model_for_fingerprint(candidate);
+        !normalized.is_empty()
+            && (normalized == detected
+                || ((normalized == "gpt-6.1-sol" || normalized == "gpt-6-astra")
+                    && (detected == "gpt-6.1-sol" || detected == "gpt-6-astra")))
+    })
+}
+
 struct SimpleRng(u64);
 
 impl SimpleRng {
@@ -1759,6 +1791,8 @@ fn error_model_probe(
         target_model: target_model.to_string(),
         effort: PROBE_REASONING_EFFORT.to_string(),
         degraded: false,
+        uncertain: false,
+        fallback_matched: false,
         skipped: false,
         detected_model: String::new(),
         detected_model_id: String::new(),
@@ -1778,6 +1812,8 @@ fn skipped_model_probe(target_model: &str) -> ModelFingerprintProbe {
         target_model: target_model.to_string(),
         effort: PROBE_REASONING_EFFORT.to_string(),
         degraded: false,
+        uncertain: false,
+        fallback_matched: false,
         skipped: true,
         detected_model: String::new(),
         detected_model_id: String::new(),
@@ -1817,18 +1853,20 @@ async fn probe_single_model_for_account(
     mut auth_json: Value,
     client: &reqwest::Client,
     target_model: &str,
+    fallback_models: &[String],
     short_label: &str,
     progress_offset: usize,
     total_samples: usize,
     trigger: Option<&str>,
 ) -> (ModelFingerprintProbe, Value, Option<String>) {
-    let challenges = generate_challenges(PROBE_SAMPLE_COUNT);
-    let mut outputs = Vec::with_capacity(PROBE_SAMPLE_COUNT);
-    let mut ttfts = Vec::with_capacity(PROBE_SAMPLE_COUNT);
+    let max_samples = PROBE_SAMPLE_COUNT + PROBE_EXTRA_SAMPLE_COUNT;
+    let challenges = generate_challenges(max_samples);
+    let mut outputs = Vec::with_capacity(max_samples);
+    let mut ttfts = Vec::with_capacity(max_samples);
     let mut last_error = None;
     let mut fatal_error = None;
 
-    for (idx, challenge) in challenges.iter().enumerate() {
+    for (idx, challenge) in challenges.iter().take(PROBE_SAMPLE_COUNT).enumerate() {
         emit_progress(
             app,
             AccountFingerprintProgressEvent {
@@ -1888,6 +1926,82 @@ async fn probe_single_model_for_account(
         }
     }
 
+    if fatal_error.is_none() && outputs.len() == PROBE_SAMPLE_COUNT {
+        let needs_extra = analyze_outputs(&outputs, true)
+            .ok()
+            .and_then(|analysis| {
+                let top = analysis.results.first()?;
+                let runner_up = analysis.results.get(1);
+                Some(
+                    is_model_degraded(target_model, &top.model, &top.display_name)
+                        && !is_verdict_confident(top, runner_up),
+                )
+            })
+            .unwrap_or(false);
+        if needs_extra {
+            for (extra_idx, challenge) in challenges.iter().skip(PROBE_SAMPLE_COUNT).enumerate() {
+                let current_num = PROBE_SAMPLE_COUNT + extra_idx + 1;
+                emit_progress(
+                    app,
+                    AccountFingerprintProgressEvent {
+                        account_key: account_key.to_string(),
+                        status: "probing".to_string(),
+                        completed_samples: progress_offset + current_num - 1,
+                        total_samples: total_samples.max(progress_offset + max_samples),
+                        message: Some(format!("{short_label} 补采 {current_num}/{max_samples}")),
+                        summary: None,
+                        api_proxy_enabled: None,
+                        trigger: trigger.map(str::to_string),
+                    },
+                );
+                match run_single_sample(
+                    app,
+                    state,
+                    account_key,
+                    auth_json.clone(),
+                    client,
+                    target_model,
+                    challenge,
+                )
+                .await
+                {
+                    Ok(sample) => {
+                        auth_json = sample.auth_json;
+                        if let Some(t) = sample.ttft_ms {
+                            ttfts.push(t);
+                        }
+                        outputs.push(OutputSample {
+                            text: sample.text,
+                            expected_count: challenge.expected_count,
+                        });
+                        if let Ok(analysis) = analyze_outputs(&outputs, true) {
+                            if let Some(top) = analysis.results.first() {
+                                let runner_up = analysis.results.get(1);
+                                let still_degraded =
+                                    is_model_degraded(target_model, &top.model, &top.display_name);
+                                if !still_degraded || is_verdict_confident(top, runner_up) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if is_fatal_account_probe_error(&err) {
+                            fatal_error = Some(err.clone());
+                            last_error = Some(err);
+                            break;
+                        }
+                        last_error = Some(err);
+                        outputs.push(OutputSample {
+                            text: String::new(),
+                            expected_count: challenge.expected_count,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let avg_ttft = if ttfts.is_empty() {
         None
     } else {
@@ -1907,11 +2021,17 @@ async fn probe_single_model_for_account(
         Ok(analysis) if !analysis.results.is_empty() => {
             let top = &analysis.results[0];
             let runner_up = analysis.results.get(1);
-            let degraded = is_model_degraded(target_model, &top.model, &top.display_name);
+            let raw_degraded = is_model_degraded(target_model, &top.model, &top.display_name);
+            let confident = is_verdict_confident(top, runner_up);
+            let uncertain = raw_degraded && !confident;
+            let degraded = raw_degraded && confident;
+            let fallback_matched = degraded && is_fallback_model(&top.model, fallback_models);
             ModelFingerprintProbe {
                 target_model: target_model.to_string(),
                 effort: PROBE_REASONING_EFFORT.to_string(),
                 degraded,
+                uncertain,
+                fallback_matched,
                 skipped: false,
                 detected_model: top.display_name.clone(),
                 detected_model_id: top.model.clone(),
@@ -1946,9 +2066,29 @@ async fn probe_single_model_for_account(
 
 fn compose_account_summary(probes: Vec<ModelFingerprintProbe>) -> AccountFingerprintSummary {
     let degraded = probes.iter().any(|probe| !probe.skipped && probe.degraded);
+    let has_blocking_degraded = probes
+        .iter()
+        .any(|probe| !probe.skipped && probe.degraded && !probe.fallback_matched);
+    let uncertain = !degraded && probes.iter().any(|probe| !probe.skipped && probe.uncertain);
+    let fallback_matched = degraded && !has_blocking_degraded;
     let primary = probes
         .iter()
-        .find(|probe| !probe.skipped && probe.degraded && !probe.detected_model.is_empty())
+        .find(|probe| {
+            !probe.skipped
+                && probe.degraded
+                && !probe.fallback_matched
+                && !probe.detected_model.is_empty()
+        })
+        .or_else(|| {
+            probes
+                .iter()
+                .find(|probe| !probe.skipped && probe.degraded && !probe.detected_model.is_empty())
+        })
+        .or_else(|| {
+            probes
+                .iter()
+                .find(|probe| !probe.skipped && probe.uncertain && !probe.detected_model.is_empty())
+        })
         .or_else(|| {
             probes
                 .iter()
@@ -2015,6 +2155,8 @@ fn compose_account_summary(probes: Vec<ModelFingerprintProbe>) -> AccountFingerp
 
     AccountFingerprintSummary {
         degraded,
+        uncertain,
+        fallback_matched,
         target_model,
         detected_model,
         detected_model_id: primary
@@ -2044,6 +2186,7 @@ async fn probe_single_account(
     state: &AppState,
     account: StoredAccount,
     target_models: &[String],
+    fallback_models: &[String],
     client: &reqwest::Client,
     trigger: Option<&str>,
 ) -> (String, AccountFingerprintSummary) {
@@ -2100,7 +2243,7 @@ async fn probe_single_account(
 
     let mut probes = Vec::with_capacity(effective_models.len());
     let mut completed_samples = 0usize;
-    let mut confirmed_degraded = false;
+    let mut confirmed_blocking_degraded = false;
     let mut fatal_error: Option<String> = None;
 
     for (index, target_model) in effective_models.iter().enumerate() {
@@ -2108,8 +2251,8 @@ async fn probe_single_account(
             probes.push(error_model_probe(target_model, 0, 0, None, fatal_err.clone()));
             continue;
         }
-        if confirmed_degraded {
-            // 前序模型已确认降智时直接早停，跳过剩余模型以节省高推理额度。
+        if confirmed_blocking_degraded {
+            // 前序模型已高置信度确认降智（且非兜底模型）时直接早停，跳过剩余模型以节省额度。
             probes.push(skipped_model_probe(target_model));
             continue;
         }
@@ -2122,6 +2265,7 @@ async fn probe_single_account(
             auth_json,
             client,
             target_model,
+            fallback_models,
             &short_label,
             completed_samples,
             completed_samples + PROBE_SAMPLE_COUNT * remaining_models,
@@ -2132,8 +2276,8 @@ async fn probe_single_account(
         completed_samples = completed_samples.saturating_add(probe.total_samples);
         if fatal.is_some() {
             fatal_error = fatal;
-        } else if probe.degraded && probe.error.is_none() {
-            confirmed_degraded = true;
+        } else if probe.degraded && !probe.fallback_matched && probe.error.is_none() {
+            confirmed_blocking_degraded = true;
         }
         probes.push(probe);
     }
@@ -2158,6 +2302,8 @@ fn error_summary(
         .collect();
     AccountFingerprintSummary {
         degraded: false,
+        uncertain: false,
+        fallback_matched: false,
         target_model: format_target_models_label(&effective_models),
         detected_model: String::new(),
         detected_model_id: String::new(),
@@ -2383,8 +2529,9 @@ async fn persist_probe_outcome(
             .any(|p| p.error.is_none() && !p.detected_model.is_empty())
             || (summary.error.is_none() && !summary.detected_model.is_empty());
 
+        let blocking_degraded = summary.has_blocking_degradation();
         let now = summary.checked_at;
-        let resolved_enabled = if any_fresh_valid && summary.degraded {
+        let resolved_enabled = if any_fresh_valid && blocking_degraded {
             for account in &mut store.accounts {
                 if account.account_key() == account_key {
                     account.api_proxy_enabled = false;
@@ -2413,7 +2560,7 @@ async fn persist_probe_outcome(
                 representative_usage.as_ref(),
             ));
             Some(false)
-        } else if any_fresh_valid && !summary.degraded {
+        } else if any_fresh_valid && !blocking_degraded && !summary.uncertain {
             let was_auto_disabled = prev_summary
                 .as_ref()
                 .is_some_and(|prev| prev.auto_disabled_by_fingerprint);
@@ -2461,7 +2608,7 @@ async fn persist_probe_outcome(
         (resolved_enabled, stored, any_fresh_valid)
     };
 
-    if final_enabled == Some(false) && any_fresh_valid && summary.degraded {
+    if final_enabled == Some(false) && any_fresh_valid && summary.has_blocking_degradation() {
         let api_proxy = state.api_proxy.lock().await;
         if let Some(handle) = api_proxy.as_ref() {
             let mut snapshot = handle.shared.lock().await;
@@ -2513,18 +2660,20 @@ pub(crate) async fn probe_account_fingerprints_internal(
 ) -> Result<ProbeAccountFingerprintsResult, String> {
     detector()?;
 
-    let (targets, configured_models) = {
+    let (targets, configured_models, configured_fallback_models) = {
         let _guard = state.store_lock.lock().await;
         let store = load_store(app)?;
         (
             select_probe_targets(&store.accounts, account_ids.as_deref()),
             store.settings.fingerprint_probe_models,
+            store.settings.fingerprint_fallback_models,
         )
     };
     if targets.is_empty() {
         return Err("没有可检测指纹的 ChatGPT 账号".to_string());
     }
 
+    let fallback_models = normalize_fingerprint_fallback_models(configured_fallback_models);
     let target_models = if let Some(explicit_models) = models {
         let filtered: Vec<String> = explicit_models
             .into_iter()
@@ -2548,8 +2697,20 @@ pub(crate) async fn probe_account_fingerprints_internal(
 
     let mut tasks = stream::iter(targets.into_iter().map(|account| {
         let target_models = target_models.clone();
+        let fallback_models = fallback_models.clone();
         let client = client.clone();
-        async move { probe_single_account(app, state, account, &target_models, &client, None).await }
+        async move {
+            probe_single_account(
+                app,
+                state,
+                account,
+                &target_models,
+                &fallback_models,
+                &client,
+                None,
+            )
+            .await
+        }
     }))
     .buffer_unordered(PROBE_ACCOUNT_CONCURRENCY);
 
@@ -2557,7 +2718,7 @@ pub(crate) async fn probe_account_fingerprints_internal(
         let (final_enabled, stored_summary) =
             persist_probe_outcome(app, state, &account_key, &summary).await?;
         let probe_succeeded = summary.error.is_none();
-        let confirmed_degraded = probe_succeeded && summary.degraded;
+        let confirmed_degraded = probe_succeeded && summary.has_blocking_degradation();
         sentinel_tracker_complete_probe(
             &account_key,
             stored_summary.checked_at,
@@ -2913,23 +3074,26 @@ async fn run_sentinel_probe_inner(
 ) -> Result<(bool, bool), String> {
     detector()?;
     let state = app.state::<AppState>();
-    let (target, target_models) = {
+    let (target, target_models, fallback_models) = {
         let _guard = state.store_lock.lock().await;
         let store = load_store(app)?;
         let now = now_unix_seconds();
         if let Some(prev) = store.settings.account_fingerprints.get(account_key) {
             if now.saturating_sub(prev.checked_at) < SENTINEL_COOLDOWN_SECS {
-                return Ok((prev.degraded, !prev.degraded));
+                let blocking = prev.has_blocking_degradation();
+                return Ok((blocking, !blocking));
             }
         }
         let target_models =
             normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models);
+        let fallback_models =
+            normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models);
         let account = store.accounts.into_iter().find(|acc| {
             acc.account_key() == account_key
                 && matches!(acc.source_kind, AccountSourceKind::Chatgpt)
                 && acc.api_proxy_enabled
         });
-        (account, target_models)
+        (account, target_models, fallback_models)
     };
     let Some(account) = target else {
         return Ok((false, true));
@@ -2945,6 +3109,7 @@ async fn run_sentinel_probe_inner(
         state.inner(),
         account,
         &target_models,
+        &fallback_models,
         &client,
         Some("sentinel"),
     )
@@ -2954,7 +3119,7 @@ async fn run_sentinel_probe_inner(
     let _ = tray::refresh_usage_surfaces_snapshot(app);
 
     let probe_clean = summary.error.is_none();
-    let confirmed_degraded = probe_clean && summary.degraded;
+    let confirmed_degraded = probe_clean && summary.has_blocking_degradation();
     let status = if summary.error.is_some() && !summary.degraded {
         "error"
     } else {
@@ -3009,13 +3174,15 @@ async fn run_due_recovery_probes_internal(
     detector()?;
     let now = now_unix_seconds();
 
-    let (due_targets, target_models) = {
+    let (due_targets, target_models, fallback_models) = {
         let _guard = state.store_lock.lock().await;
         let mut store = load_store(app)?;
         let mut store_dirty = false;
         let mut due_candidates: Vec<(i64, StoredAccount)> = Vec::new();
         let target_models =
             normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models.clone());
+        let fallback_models =
+            normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models.clone());
         let tracked_keys: Vec<String> = store
             .settings
             .account_fingerprints
@@ -3084,6 +3251,7 @@ async fn run_due_recovery_probes_internal(
                 .map(|(_, acc)| acc)
                 .collect::<Vec<_>>(),
             target_models,
+            fallback_models,
         )
     };
 
@@ -3130,13 +3298,14 @@ async fn run_due_recovery_probes_internal(
             state,
             account,
             &target_models,
+            &fallback_models,
             &client,
             Some("recovery"),
         )
         .await;
         let persist_res = persist_probe_outcome(app, state, &account_key, &summary).await;
         let probe_clean = summary.error.is_none();
-        let confirmed_degraded = probe_clean && summary.degraded;
+        let confirmed_degraded = probe_clean && summary.has_blocking_degradation();
         sentinel_tracker_complete_probe(
             &account_key,
             summary.checked_at,
@@ -3337,6 +3506,8 @@ mod tests {
             target_model: "gpt-6.2-sol".to_string(),
             effort: PROBE_REASONING_EFFORT.to_string(),
             degraded: true,
+            uncertain: false,
+            fallback_matched: false,
             skipped: false,
             detected_model: "gpt-5.6-luna".to_string(),
             detected_model_id: "gpt-5.6-luna".to_string(),
@@ -3351,6 +3522,8 @@ mod tests {
         };
         let prev = AccountFingerprintSummary {
             degraded: true,
+            uncertain: false,
+            fallback_matched: false,
             target_model: "6.2sol/6.2astra".to_string(),
             detected_model: "gpt-5.6-luna".to_string(),
             detected_model_id: "gpt-5.6-luna".to_string(),
@@ -3433,6 +3606,8 @@ mod tests {
             target_model: "gpt-6.3-astra".to_string(),
             effort: PROBE_REASONING_EFFORT.to_string(),
             degraded: false,
+            uncertain: false,
+            fallback_matched: false,
             skipped: false,
             detected_model: "gpt-6.3-astra".to_string(),
             detected_model_id: "gpt-6.3-astra".to_string(),
@@ -3461,6 +3636,8 @@ mod tests {
             target_model: "gpt-6.3-astra".to_string(),
             effort: PROBE_REASONING_EFFORT.to_string(),
             degraded: true,
+            uncertain: false,
+            fallback_matched: false,
             skipped: false,
             detected_model: "gpt-5.6-luna".to_string(),
             detected_model_id: "gpt-5.6-luna".to_string(),
@@ -3493,6 +3670,163 @@ mod tests {
         let single_summary = compose_account_summary(vec![next_first]);
         assert_eq!(single_summary.target_model, "gpt-6.3-astra");
         assert_eq!(single_summary.probes.len(), 1);
+    }
+
+    #[test]
+    fn confidence_gate_and_fallback_models_prevent_false_disabling() {
+        assert_eq!(PROBE_REASONING_EFFORT, "low");
+
+        // Close 6.3 vs 6.2 margin (~50% / 69% confidence) must NOT be treated as confident degradation.
+        let low_conf_top = ModelScore {
+            model: "gpt-6.2-astra".to_string(),
+            display_name: "gpt-6.2-astra".to_string(),
+            score: 3.108,
+            probability: Some(0.5004),
+        };
+        let low_conf_ru = ModelScore {
+            model: "gpt-6.2-sol".to_string(),
+            display_name: "gpt-6.2-sol".to_string(),
+            score: 3.075,
+            probability: Some(0.49),
+        };
+        assert!(!is_verdict_confident(&low_conf_top, Some(&low_conf_ru)));
+
+        let borderline_top = ModelScore {
+            model: "gpt-6.2-astra".to_string(),
+            display_name: "gpt-6.2-astra".to_string(),
+            score: 3.178,
+            probability: Some(0.694),
+        };
+        let borderline_ru = ModelScore {
+            model: "gpt-6.2-sol".to_string(),
+            display_name: "gpt-6.2-sol".to_string(),
+            score: 2.897,
+            probability: Some(0.28),
+        };
+        assert!(!is_verdict_confident(&borderline_top, Some(&borderline_ru)));
+
+        // High-confidence / wide-margin verdicts pass both calibrated (n=3) and uncalibrated (n=5) gates.
+        let clear_top = ModelScore {
+            model: "gpt-5.6-luna".to_string(),
+            display_name: "gpt-5.6-luna".to_string(),
+            score: 4.55,
+            probability: Some(0.9999),
+        };
+        let clear_ru = ModelScore {
+            model: "gpt-6-luna".to_string(),
+            display_name: "gpt-6-luna".to_string(),
+            score: 2.10,
+            probability: Some(0.0001),
+        };
+        assert!(is_verdict_confident(&clear_top, Some(&clear_ru)));
+        let extra_sample_clear = ModelScore {
+            probability: None,
+            ..clear_top.clone()
+        };
+        assert!(is_verdict_confident(&extra_sample_clear, Some(&clear_ru)));
+        let extra_sample_close = ModelScore {
+            score: 3.30,
+            probability: None,
+            ..low_conf_top.clone()
+        };
+        assert!(!is_verdict_confident(&extra_sample_close, Some(&low_conf_ru)));
+
+        // Fallback model matching.
+        let fallbacks = vec!["gpt-6.2-astra".to_string(), "gpt-6.1-sol".to_string()];
+        assert!(is_fallback_model("gpt-6.2-astra", &fallbacks));
+        assert!(is_fallback_model("gpt-6-astra", &fallbacks));
+        assert!(!is_fallback_model("gpt-5.6-luna", &fallbacks));
+        assert!(!is_fallback_model("gpt-6.2-astra", &[]));
+
+        // Degraded into an allowed fallback model must NOT block/disable the account.
+        let fallback_probe = ModelFingerprintProbe {
+            target_model: "gpt-6.3-astra".to_string(),
+            effort: PROBE_REASONING_EFFORT.to_string(),
+            degraded: true,
+            uncertain: false,
+            fallback_matched: true,
+            skipped: false,
+            detected_model: "gpt-6.2-astra".to_string(),
+            detected_model_id: "gpt-6.2-astra".to_string(),
+            confidence: Some(0.95),
+            score: Some(3.75),
+            runner_up_model: Some("gpt-6.3-astra".to_string()),
+            runner_up_score: Some(3.05),
+            valid_samples: 3,
+            total_samples: 3,
+            ttft_ms: Some(1200),
+            error: None,
+        };
+        let normal_second = ModelFingerprintProbe {
+            target_model: "gpt-6.2-sol".to_string(),
+            effort: PROBE_REASONING_EFFORT.to_string(),
+            degraded: false,
+            uncertain: false,
+            fallback_matched: false,
+            skipped: false,
+            detected_model: "gpt-6.2-sol".to_string(),
+            detected_model_id: "gpt-6.2-sol".to_string(),
+            confidence: Some(0.99),
+            score: Some(3.6),
+            runner_up_model: None,
+            runner_up_score: None,
+            valid_samples: 3,
+            total_samples: 3,
+            ttft_ms: Some(1100),
+            error: None,
+        };
+        let fallback_summary = compose_account_summary(vec![fallback_probe.clone(), normal_second]);
+        assert!(fallback_summary.degraded);
+        assert!(fallback_summary.fallback_matched);
+        assert!(!fallback_summary.has_blocking_degradation());
+
+        // If another probe degrades to a non-fallback model, account MUST be blocked.
+        let blocking_second = ModelFingerprintProbe {
+            target_model: "gpt-6.2-sol".to_string(),
+            effort: PROBE_REASONING_EFFORT.to_string(),
+            degraded: true,
+            uncertain: false,
+            fallback_matched: false,
+            skipped: false,
+            detected_model: "gpt-5.6-luna".to_string(),
+            detected_model_id: "gpt-5.6-luna".to_string(),
+            confidence: Some(0.999),
+            score: Some(4.5),
+            runner_up_model: None,
+            runner_up_score: None,
+            valid_samples: 3,
+            total_samples: 3,
+            ttft_ms: Some(900),
+            error: None,
+        };
+        let mixed_summary = compose_account_summary(vec![fallback_probe, blocking_second]);
+        assert!(mixed_summary.degraded);
+        assert!(!mixed_summary.fallback_matched);
+        assert!(mixed_summary.has_blocking_degradation());
+
+        // Uncertain probe does not set degraded or block.
+        let uncertain_probe = ModelFingerprintProbe {
+            target_model: "gpt-6.3-astra".to_string(),
+            effort: PROBE_REASONING_EFFORT.to_string(),
+            degraded: false,
+            uncertain: true,
+            fallback_matched: false,
+            skipped: false,
+            detected_model: "gpt-6.2-astra".to_string(),
+            detected_model_id: "gpt-6.2-astra".to_string(),
+            confidence: Some(0.55),
+            score: Some(3.1),
+            runner_up_model: Some("gpt-6.2-sol".to_string()),
+            runner_up_score: Some(3.05),
+            valid_samples: 5,
+            total_samples: 5,
+            ttft_ms: Some(1500),
+            error: None,
+        };
+        let uncertain_summary = compose_account_summary(vec![uncertain_probe]);
+        assert!(!uncertain_summary.degraded);
+        assert!(uncertain_summary.uncertain);
+        assert!(!uncertain_summary.has_blocking_degradation());
     }
 
     #[test]
@@ -3762,6 +4096,8 @@ mod tests {
         };
         let mut summary = AccountFingerprintSummary {
             degraded: true,
+            uncertain: false,
+            fallback_matched: false,
             target_model: "6.3astra/6.2sol".to_string(),
             detected_model: "gpt-5.6-luna".to_string(),
             detected_model_id: "gpt-5.6-luna".to_string(),

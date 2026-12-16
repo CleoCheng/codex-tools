@@ -908,6 +908,28 @@ button.accountFingerprintBadge:disabled {
   background: rgba(156, 163, 175, 0.1);
 }
 
+.accountFingerprintBadge.isFallback,
+.accountFingerprintBadge .fpBadgeLine.isFallback,
+.fingerprintDetailCard .detailFingerprintValue.isFallback {
+  color: #d97706;
+}
+
+.accountFingerprintBadge.isFallback {
+  border-color: rgba(217, 119, 6, 0.34);
+  background: rgba(217, 119, 6, 0.1);
+}
+
+.accountFingerprintBadge.isUncertain,
+.accountFingerprintBadge .fpBadgeLine.isUncertain,
+.fingerprintDetailCard .detailFingerprintValue.isUncertain {
+  color: #ca8a04;
+}
+
+.accountFingerprintBadge.isUncertain {
+  border-color: rgba(202, 138, 4, 0.32);
+  background: rgba(202, 138, 4, 0.08);
+}
+
 .accountFingerprintBadge .fpBadgeLine.isError,
 .fingerprintDetailCard .detailFingerprintValue.isError {
   color: color-mix(in srgb, var(--danger) 82%, var(--ink) 18%);
@@ -921,7 +943,9 @@ button.accountFingerprintBadge:disabled {
 
 button.accountFingerprintBadge.isUntested:hover:not(:disabled),
 button.accountFingerprintBadge.isNormal:hover:not(:disabled),
-button.accountFingerprintBadge.isDegraded:hover:not(:disabled) {
+button.accountFingerprintBadge.isDegraded:hover:not(:disabled),
+button.accountFingerprintBadge.isFallback:hover:not(:disabled),
+button.accountFingerprintBadge.isUncertain:hover:not(:disabled) {
   border-color: var(--brand);
 }
 

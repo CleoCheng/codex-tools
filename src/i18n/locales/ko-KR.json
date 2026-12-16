@@ -540,7 +540,8 @@
       "endTime": "매일 종료"
     },
     "fingerprint": {
-      "modelsLabel": "검사 모델"
+      "modelsLabel": "검사 모델",
+      "fallbackModelsLabel": "대체 허용 모델 (비활성화 안 함)"
     },
     "launchCodexAfterSwitch": {
       "label": "전환 후 Codex 실행",

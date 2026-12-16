@@ -85,6 +85,8 @@ export type UiCopy = {
   stateDisabled: string;
   fingerprintNormal: string;
   fingerprintDegraded: string;
+  fingerprintFallback: string;
+  fingerprintUncertain: string;
   fingerprintUntested: string;
   fingerprintSkipped: string;
   fingerprintProbing: string;
@@ -99,9 +101,12 @@ export type UiCopy = {
   fingerprintCheckedPrefix: string;
   fingerprintEmpty: (models: string[]) => string;
   fingerprintConfigureModels: string;
+  fingerprintProbeModelsLabel: string;
+  fingerprintFallbackModelsLabel: string;
   fingerprintCustomModelPlaceholder: string;
   fingerprintAddModel: string;
   fingerprintResetDefault: string;
+  fingerprintClearModels: string;
   fingerprintNotInBank: string;
   fingerprintNextRecovery: string;
   fingerprintAutoDisabledHint: string;
@@ -111,9 +116,11 @@ export type UiCopy = {
 export type AccountsGridProps = {
   accountFingerprints?: Record<string, AccountFingerprintSummary>;
   fingerprintProbeModels?: string[];
+  fingerprintFallbackModels?: string[];
   fingerprintProbeModelOptions?: FingerprintProbeModelOption[];
   savingFingerprintModels?: boolean;
   onUpdateFingerprintProbeModels?: (models: string[]) => void;
+  onUpdateFingerprintFallbackModels?: (models: string[]) => void;
   probingAccountKeys?: string[];
   probingAllFingerprints?: boolean;
   onProbeFingerprints?: (accounts?: AccountSummary[]) => Promise<void>;

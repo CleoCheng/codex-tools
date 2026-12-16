@@ -191,7 +191,8 @@ check(
   classicSettings.includes("classicSettingsPage") &&
     !classicSettings.includes('role="tabpanel"') &&
     occurrences(classicSettings, 'class="uiSection classicSettingsGroup"') === 6 &&
-    classicSettings.includes("静默升级"),
+    classicSettings.includes("静默升级") &&
+    classicSettings.includes("兜底模型（不停用）"),
 );
 check(
   "Settings no longer expose layout selection",
