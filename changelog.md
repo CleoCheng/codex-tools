@@ -2,6 +2,22 @@
 
 ### Released
 
+- v3.3.5
+
+#### English
+
+1. Add zero-restart automatic hot-reloading for the fingerprint detector bank (`shared_detector.bin` + model metadata): checks `lm.ikale.io` with jsdmirror/jsDelivr fallback mirrors on startup (15s delay) and every 6 hours, validates schemas, bounded `zstd` decompression, SHA-256, and monotonic `built_at`, caches atomically on disk, swaps the live detector pointer via `RwLock<Arc<_>>`, and surfaces bank status & manual check in Settings.
+2. Harden fingerprint probing, scoring, and recovery: fix partial scoring wipeout on failed extra sampling, run first 2 samples concurrently with `response.model` hard-mismatch short-circuiting and 1x soft-invalid retry, detect per-sample A/B mixed routing and low-confidence normal verdicts, guard unbanked custom models against false disabling, fix multi-model summary merging & partial-failure recovery safety, and unify `fingerprintFallbackModels` across SSE preflight, non-streaming/compact replay, sentinel, and immediate settings reconciliation.
+3. Upgrade passive sentinel and auto-switch: decouple periodic healthy audits from candidate deprioritization to protect Prompt Cache / sequential session affinity, add `cached_input_tokens` filtering for short tool-call false positives, use 60s debounce with targeted single-model re-probing for `ImmediateModelMismatch`, add reasoning-effort mismatch quarantine, and softly prefer clean fingerprint candidates during auto-switch.
+4. Improve API proxy capacity/overload failover: extend SSE preflight opening window from `3s` to `15s` (45s total failover budget, up to 12 retries) while treating `codex.rate_limits` / keepalive events as non-content control frames so delayed `server_is_overloaded` / `Selected model is at capacity` rejections transparently switch to healthy accounts, classify non-5xx HTTP capacity errors as retriable, and prevent older concurrent streams from clearing newer overload cooldowns.
+
+#### 中文
+
+1. 新增指纹检测模型库（`shared_detector.bin` 及模型元数据）免重启自动热更新：启动 15 秒后及每 6 小时自动按 `lm.ikale.io` -> jsdmirror -> jsDelivr 顺序拉取校验（含 Schema、限额 `zstd` 解压、SHA-256 与 `built_at` 防降级），原子落盘缓存并通过 `RwLock<Arc<_>>` 在线热切换，设置页实时展示模型库状态并支持手动检查更新。
+2. 全面优化降智探测、评分与恢复机制：修复补采失败导致已有有效样本被清零的问题；首轮 2 样本并发采样并新增 `response.model` 硬失配短路与格式软无效重试；新增逐样本 A/B 混合路由与正常侧低置信度识别；未内置新模型默认参考展示避免误停用；修复多模型合并覆盖与部分失败误恢复；全链路统一 `fingerprintFallbackModels`（SSE 预检 / 非流式与 compact 重放 / 哨兵）并在修改设置后即时重算启用状态。
+3. 升级被动哨兵与自动切换联动：定期健康抽检不再降权健康账号（保护 Prompt Cache 与顺序会话亲和）；结合 `cached_input_tokens` 抑制短工具调用假阳性；`ImmediateModelMismatch` 改为 60s 防抖与定向单模型快速复检；新增按推理档位分流保护隔离；自动切换增加指纹健康分级软偏好。
+4. 强化反代满载/过载自动切换：将 SSE 首包预检窗口从 `3s` 延长至 `15s`（跨账号总预算 `45s`、最多连续换号 12 次），并将 `codex.rate_limits` / 心跳帧识别为控制事件，在不增加正常请求首字延迟的前提下完整拦截 5~15 秒延迟返回的 `server_is_overloaded` / `Selected model is at capacity` 并透明切换健康账号；补全非 5xx HTTP 满载错误重试识别，并修复并发旧流完成时误清最新冷却的竞态问题。
+
 - v3.3.4
 
 #### English
