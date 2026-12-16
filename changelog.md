@@ -2,6 +2,20 @@
 
 ### Released
 
+- v3.3.4
+
+#### English
+
+1. Fix API proxy `average`-mode deadlock when upstream returns HTTP 200 with in-stream SSE errors (`server_is_overloaded` / `response.failed`): add an in-memory per-account cooldown & health tier shared by desktop and `codex-tools-proxyd`, honoring `retry-after` / `retry-after-ms` (clamped `30s-600s`) with exponential backoff and graceful fallback to the earliest-thawing account when all accounts are cooling down.
+2. Upgrade SSE opening preflight to buffer initial control events (`response.created` / `in_progress` / `metadata`, bounded to 3s) and transparently fail over to the next healthy account before first output while excluding non-retriable client errors (`invalid_request_error`, `context_length_exceeded`), plus late-stream terminal health hooks and redacted account/SSE outcome logging.
+3. Add short jittered retry on transient Windows file-lock sharing violations (`os error 32` / `PROJECT_SHARING_BUSY`) for `.accounts-store.lock` to prevent dropped settings/proxy state persistence during background usage refreshes.
+
+#### 中文
+
+1. 修复 API 反代在 `average` 模式下因上游返回 HTTP 200 但 SSE 流内报错（如 `server_is_overloaded` / `response.failed`）导致低周用量异常账号无限死锁的问题：新增内存级账号冷却与健康分层排序（桌面端与独立 `proxyd` 共享），优先按 `retry-after` / `retry-after-ms`（钳位 `30s~600s`）或指数退避冷却，全池冷却时自动回退至最早解冻账号。
+2. 升级 SSE 首包预检缓冲（覆盖 `response.created / in_progress / metadata` 且上限 3s），在首字输出前捕获可重试流内错误时透明切下一个健康账号（严格排除 `invalid_request_error` / `context_length_exceeded` 等客户端错误），并补齐后期流终态冷却回调与脱敏账号/SSE 终态日志。
+3. 为 Windows 账号存储锁 `.accounts-store.lock` 增加针对 `os error 32`（`PROJECT_SHARING_BUSY`）的短退避抖动重试，避免后台用量刷新期间丢失反代模式或账号状态持久化。
+
 - v3.3.3
 
 #### English
