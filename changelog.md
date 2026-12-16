@@ -2,6 +2,20 @@
 
 ### Released
 
+- v3.3.3
+
+#### English
+
+1. Align fingerprint probe `reasoning.effort` with the `Ikaleio/dubias` reference bank (`low`) to eliminate reasoning-effort mismatch and reduce probe latency/timeouts.
+2. Add confidence & score-margin gating (`>= 85%` calibrated confidence with `>= 0.35` margin, or `>= 0.50` uncalibrated margin) plus automatic extra sampling (up to 5 samples) before marking degradation; inconclusive verdicts are shown as uncertain without auto-disabling accounts.
+3. Add configurable **Fallback models (keep enabled)** (`fingerprintFallbackModels`) in Settings and Account Detail: when a probed model degrades into a configured fallback model, display it with a distinct fallback badge/status while keeping the account enabled for smart switch and the API proxy.
+
+#### 中文
+
+1. 将模型指纹探针的 `reasoning.effort` 调整为 `low`，对齐 `Ikaleio/dubias` 参考指纹库采集口径，减少高推理深度漂移与超时。
+2. 为降智判定加入置信度与分差门控（3 样本标定置信度 ≥ 85% 且分差 ≥ 0.35，补采后未标定分差 ≥ 0.50）与自动补采（最多 5 样本）；补采后仍不明确则标记为「置信度不足」，不误停账号。
+3. 在设置页与账号详情「配置模型」中新增可选的「兜底模型（不停用）」（`fingerprintFallbackModels`）：当模型降智到已配置的兜底模型时，保留实测指纹展示并以独立兜底样式区分，同时继续检测其余模型且不停用账号（智能切换与反代池保持可用）。
+
 - v3.3.2
 
 #### English
