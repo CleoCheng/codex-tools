@@ -361,7 +361,7 @@ fn acquire_store_guard(path: &Path) -> Result<StoreWriteGuard, String> {
     fs::create_dir_all(parent).map_err(|_| "PROJECT_SHARING_IO")?;
     let guard = StoreWriteGuard {
         path: path.to_path_buf(),
-        _lock: crate::store_lock::FileLock::acquire(&parent.join(".accounts-store.lock"))?,
+        _lock: crate::store_lock::FileLock::acquire_with_retry(&parent.join(".accounts-store.lock"))?,
     };
     crate::store_lock::ensure_store_available(path)?;
     Ok(guard)

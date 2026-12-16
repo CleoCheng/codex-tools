@@ -70,14 +70,36 @@ pub(crate) fn ensure_store_available(store: &Path) -> Result<(), String> {
 pub(crate) struct FileLock {
     _file: File,
 }
+
+enum LockAcquireFailure {
+    Busy(String),
+    Fatal(String),
+}
+
+fn is_transient_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+        if matches!(error.raw_os_error(), Some(32 | 33)) {
+            return true;
+        }
+    }
+    false
+}
+
 impl FileLock {
-    pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
+    fn try_acquire_once(path: &Path) -> Result<Self, LockAcquireFailure> {
         if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
             log::warn!(
                 "PROJECT_SHARING_INVALID_STATE stage=lock-file path={} reason=not-a-regular-file",
                 path.display()
             );
-            return Err("PROJECT_SHARING_INVALID_STATE".into());
+            return Err(LockAcquireFailure::Fatal(
+                "PROJECT_SHARING_INVALID_STATE".into(),
+            ));
         }
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
@@ -92,11 +114,16 @@ impl FileLock {
             options.share_mode(0);
         }
         let file = options.open(path).map_err(|error| {
-            log::warn!(
-                "PROJECT_SHARING_BUSY stage=lock-file path={} reason={error}",
-                path.display()
-            );
-            "PROJECT_SHARING_BUSY".to_string()
+            let reason = error.to_string();
+            if is_transient_lock_contention(&error) {
+                LockAcquireFailure::Busy(reason)
+            } else {
+                log::warn!(
+                    "PROJECT_SHARING_BUSY stage=lock-file path={} reason={reason}",
+                    path.display()
+                );
+                LockAcquireFailure::Fatal("PROJECT_SHARING_BUSY".to_string())
+            }
         })?;
         #[cfg(unix)]
         {
@@ -109,14 +136,57 @@ impl FileLock {
             }
             // LOCK_EX | LOCK_NB on macOS/Linux/BSD; closing the handle releases it.
             if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 {
-                return Err("PROJECT_SHARING_BUSY".into());
+                return Err(LockAcquireFailure::Busy("flock LOCK_EX|LOCK_NB busy".into()));
             }
         }
         #[cfg(not(any(unix, windows)))]
         {
-            return Err("PROJECT_SHARING_UNSUPPORTED_PLATFORM".into());
+            return Err(LockAcquireFailure::Fatal(
+                "PROJECT_SHARING_UNSUPPORTED_PLATFORM".into(),
+            ));
         }
         Ok(Self { _file: file })
+    }
+
+    pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
+        match Self::try_acquire_once(path) {
+            Ok(lock) => Ok(lock),
+            Err(LockAcquireFailure::Busy(reason)) => {
+                log::warn!(
+                    "PROJECT_SHARING_BUSY stage=lock-file path={} reason={reason}",
+                    path.display()
+                );
+                Err("PROJECT_SHARING_BUSY".into())
+            }
+            Err(LockAcquireFailure::Fatal(code)) => Err(code),
+        }
+    }
+
+    pub(crate) fn acquire_with_retry(path: &Path) -> Result<Self, String> {
+        const BACKOFF_MS: &[u64] = &[20, 40, 60, 90, 120, 150];
+        let mut last_reason = String::new();
+        for attempt in 0..=BACKOFF_MS.len() {
+            match Self::try_acquire_once(path) {
+                Ok(lock) => return Ok(lock),
+                Err(LockAcquireFailure::Busy(reason)) => {
+                    last_reason = reason;
+                    if let Some(&base_ms) = BACKOFF_MS.get(attempt) {
+                        let jitter_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| (d.subsec_nanos() as u64) % 25)
+                            .unwrap_or(0);
+                        std::thread::sleep(std::time::Duration::from_millis(base_ms + jitter_ms));
+                    }
+                }
+                Err(LockAcquireFailure::Fatal(code)) => return Err(code),
+            }
+        }
+        log::warn!(
+            "PROJECT_SHARING_BUSY stage=lock-file path={} attempts={} reason={last_reason}",
+            path.display(),
+            BACKOFF_MS.len() + 1
+        );
+        Err("PROJECT_SHARING_BUSY".into())
     }
 }
 pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
@@ -223,6 +293,31 @@ mod tests {
         assert!(
             private_dir_with_permissions(&dir, |_| Err("synthetic ACL failure".into())).is_err()
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn acquire_with_retry_succeeds_after_transient_lock_release() {
+        let dir =
+            std::env::temp_dir().join(format!("synthetic-lock-retry-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let lock_path = dir.join(".accounts-store.lock");
+
+        let held = FileLock::acquire(&lock_path).expect("initial lock should succeed");
+        assert_eq!(
+            FileLock::acquire(&lock_path).err().as_deref(),
+            Some("PROJECT_SHARING_BUSY")
+        );
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(held);
+        });
+
+        let reacquired = FileLock::acquire_with_retry(&lock_path)
+            .expect("acquire_with_retry should succeed once transient lock releases");
+        drop(reacquired);
+        releaser.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

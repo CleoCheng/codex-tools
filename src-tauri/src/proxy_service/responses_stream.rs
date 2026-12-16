@@ -1,22 +1,41 @@
 //! Responses termination policy shared by HTTP SSE and WebSocket forwarding.
 use super::*;
 
+#[cfg(test)]
 pub(super) fn events(
+    upstream: UpstreamByteStream,
+) -> Pin<Box<dyn Stream<Item = SseEvent> + Send>> {
+    events_with_health(upstream, None)
+}
+
+fn events_with_health(
     mut upstream: UpstreamByteStream,
+    health_target: Option<(ProxyStorageContext, ApiProxyUsageMetadata)>,
 ) -> Pin<Box<dyn Stream<Item = SseEvent> + Send>> {
     Box::pin(stream! {
         let mut decoder = SseDecoder::default();
         let mut state = Termination::default();
+        let mut health_observer = StreamHealthObserver::default();
         while let Some(chunk) = upstream.next().await {
             match chunk {
                 Ok(chunk) => {
                     for event in decoder.push(&chunk) {
+                        health_observer.observe(&event);
                         let event = state.observe(event);
+                        if state.terminal {
+                            if let Some((storage, metadata)) = health_target.as_ref() {
+                                health_observer.finalize(storage, metadata, false);
+                            }
+                            yield event;
+                            return;
+                        }
                         yield event;
-                        if state.terminal { return; }
                     }
                 }
                 Err(_) => {
+                    if let Some((storage, metadata)) = health_target.as_ref() {
+                        health_observer.finalize(storage, metadata, true);
+                    }
                     // Transport errors can contain URLs/credentials. Never reflect them.
                     yield state.failure("upstream_stream_interrupted");
                     return;
@@ -24,9 +43,19 @@ pub(super) fn events(
             }
         }
         for event in decoder.finish() {
+            health_observer.observe(&event);
             let event = state.observe(event);
+            if state.terminal {
+                if let Some((storage, metadata)) = health_target.as_ref() {
+                    health_observer.finalize(storage, metadata, false);
+                }
+                yield event;
+                return;
+            }
             yield event;
-            if state.terminal { return; }
+        }
+        if let Some((storage, metadata)) = health_target.as_ref() {
+            health_observer.finalize(storage, metadata, true);
         }
         yield state.failure("upstream_stream_interrupted");
     })
@@ -109,7 +138,10 @@ pub(super) fn build_passthrough_sse_response(
 ) -> Response<Body> {
     let (headers, upstream) = upstream.into_stream();
     let output = stream! {
-        let mut events = events(upstream);
+        let mut events = events_with_health(
+            upstream,
+            Some((usage_storage.clone(), usage_metadata.clone())),
+        );
         let mut recorded_usage = false;
         while let Some(event) = events.next().await {
             maybe_record_stream_usage_tokens(
@@ -140,7 +172,10 @@ pub(super) async fn relay_responses_sse_to_websocket(
     usage_metadata: ApiProxyUsageMetadata,
 ) -> Result<(), String> {
     let (_, upstream) = upstream.into_stream();
-    let mut events = events(upstream);
+    let mut events = events_with_health(
+        upstream,
+        Some((usage_storage.clone(), usage_metadata.clone())),
+    );
     let mut recorded_usage = false;
     while let Some(event) = events.next().await {
         maybe_record_stream_usage_tokens(
