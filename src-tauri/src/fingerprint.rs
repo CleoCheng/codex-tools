@@ -1,9 +1,17 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fs;
+use std::io::Cursor;
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -12,6 +20,8 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
 use tauri::AppHandle;
 use tauri::Emitter;
 use tauri::Manager;
@@ -19,6 +29,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::account_service;
+use crate::app_paths;
 use crate::auth;
 use crate::auto_switch;
 use crate::models::default_fingerprint_probe_models;
@@ -27,6 +38,8 @@ use crate::models::normalize_fingerprint_probe_models;
 use crate::models::AccountFingerprintProgressEvent;
 use crate::models::AccountFingerprintSummary;
 use crate::models::AccountSourceKind;
+use crate::models::AccountsStore;
+use crate::models::FingerprintBankStatus;
 use crate::models::FingerprintProbeModelOption;
 use crate::models::ModelFingerprintProbe;
 use crate::models::ProbeAccountFingerprintsResult;
@@ -48,15 +61,40 @@ const BANK_META_JSON: &str = include_str!("fingerprint_data/bank_meta.json");
 
 pub(crate) const PROBE_REASONING_EFFORT: &str = "low";
 pub(crate) const ACCOUNT_FINGERPRINT_PROGRESS_EVENT: &str = "account-fingerprint-progress";
+pub(crate) const FINGERPRINT_BANK_UPDATED_EVENT: &str = "fingerprint-bank-updated";
+
+const FINGERPRINT_BANK_DATA_MIRRORS: &[&str] = &[
+    "https://lm.ikale.io/data/",
+    "https://cdn.jsdmirror.com/npm/lmfpd-data@latest/",
+    "https://cdn.jsdelivr.net/npm/lmfpd-data@latest/",
+];
+const FINGERPRINT_BANK_DATA_SCHEMA: &str = "lmfpd-data-v1";
+const FINGERPRINT_BANK_DETECTOR_SCHEMA: &str = "shared-detector-v2";
+const FINGERPRINT_BANK_CACHE_FILENAME: &str = "fingerprint-bank-cache.bin";
+const FINGERPRINT_BANK_BUNDLE_TIMEOUT_SECS: u64 = 15;
+const FINGERPRINT_BANK_CHUNK_TIMEOUT_SECS: u64 = 90;
+const FINGERPRINT_BANK_MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+const FINGERPRINT_BANK_MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+const FINGERPRINT_BANK_MAX_DETECTOR_BYTES: usize = 64 * 1024 * 1024;
+const FINGERPRINT_BANK_STARTUP_DELAY_SECS: u64 = 15;
+const FINGERPRINT_BANK_REFRESH_INTERVAL_SECS: u64 = 6 * 60 * 60;
 
 const PROBE_SAMPLE_COUNT: usize = 3;
 const PROBE_EXTRA_SAMPLE_COUNT: usize = 2;
+const PROBE_INVALID_SAMPLE_RETRIES: usize = 1;
+const PROBE_INVALID_SAMPLE_RETRY_DELAY_MS: u64 = 1_000;
 const FAST_PATH_MIN_SAMPLES: usize = 2;
 const FAST_PATH_MIN_SCORE: f64 = 3.0;
 const FAST_PATH_MIN_MARGIN: f64 = 1.5;
 const DEGRADED_MIN_CONFIDENCE: f64 = 0.85;
 const DEGRADED_MIN_MARGIN_CALIBRATED: f64 = 0.35;
 const DEGRADED_MIN_MARGIN_UNCALIBRATED: f64 = 0.50;
+const NORMAL_MIN_CONFIDENCE: f64 = 0.60;
+const NORMAL_MIN_MARGIN_VS_DEGRADED: f64 = 0.25;
+const MIXED_SAMPLE_MIN_SCORE: f64 = 2.8;
+const MIXED_SAMPLE_MIN_MARGIN: f64 = 1.0;
+const MIXED_SAMPLE_LOW_TIER_MIN_SCORE: f64 = 2.5;
+const MIXED_SAMPLE_LOW_TIER_MIN_MARGIN: f64 = 0.8;
 const PROBE_ACCOUNT_CONCURRENCY: usize = 4;
 const PROBE_ATTEMPT_TIMEOUT_SECS: u64 = 150;
 const PROBE_MAX_ATTEMPTS: usize = 3;
@@ -64,13 +102,18 @@ const MAX_PROBE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 const SENTINEL_CONSECUTIVE_THRESHOLD: usize = 3;
 const SENTINEL_COOLDOWN_SECS: i64 = 15 * 60;
+const SENTINEL_MISMATCH_DEBOUNCE_SECS: i64 = 60;
 const SENTINEL_MISMATCH_QUARANTINE_SECS: i64 = 5 * 60;
 const SENTINEL_PROBING_QUARANTINE_SECS: i64 = 3 * 60;
+const SENTINEL_EFFORT_MISMATCH_WINDOW_SECS: i64 = 30 * 60;
 const SENTINEL_MIN_INPUT_TOKENS: i64 = 800;
+const SENTINEL_MIN_UNCACHED_INPUT_TOKENS: i64 = 300;
 const SENTINEL_MIN_OUTPUT_TOKENS: i64 = 40;
+const SENTINEL_MIN_CACHED_CALL_OUTPUT_TOKENS: i64 = 120;
 const SENTINEL_LOW_REASONING_THRESHOLD: i64 = 16;
 const SENTINEL_HEALTHY_REASONING_THRESHOLD: i64 = 64;
-const SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL: usize = 6;
+const SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL: usize = 24;
+const SENTINEL_AUDIT_COOLDOWN_SECS: i64 = 60 * 60;
 
 const RECOVERY_BACKOFF_SECS: [i64; 5] = [60 * 60, 2 * 60 * 60, 4 * 60 * 60, 8 * 60 * 60, 12 * 60 * 60];
 const RECOVERY_MIN_INTERVAL_SECS: i64 = 15 * 60;
@@ -104,6 +147,7 @@ struct BankModelMeta {
     id: String,
     display_name: String,
     family: String,
+    #[allow(dead_code)]
     family_name: String,
     response_count: usize,
 }
@@ -266,9 +310,33 @@ struct Calibration {
 }
 
 struct LoadedDetector {
+    built_at: String,
+    detector_sha256: String,
+    source: &'static str,
     models: Vec<BankModelMeta>,
     ranker: Ranker,
     calibration: Option<Calibration>,
+}
+
+#[derive(Default)]
+struct BankSyncState {
+    last_checked_at: Option<i64>,
+    last_updated_at: Option<i64>,
+    last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RemoteBundleFileEntry {
+    parts: Vec<String>,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct RemoteBundleManifest {
+    schema: String,
+    detector_schema: String,
+    built_at: String,
+    files: HashMap<String, RemoteBundleFileEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -489,7 +557,64 @@ const LANGUAGES: [ChallengeLanguage; 5] = [
     },
 ];
 
-static LOADED_DETECTOR: OnceLock<Result<LoadedDetector, String>> = OnceLock::new();
+static ACTIVE_DETECTOR: OnceLock<RwLock<Result<Arc<LoadedDetector>, String>>> = OnceLock::new();
+static BANK_SYNC_STATE: OnceLock<StdMutex<BankSyncState>> = OnceLock::new();
+static BANK_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static FALLBACK_MODELS_CACHE: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
+
+fn bank_sync_state() -> &'static StdMutex<BankSyncState> {
+    BANK_SYNC_STATE.get_or_init(|| StdMutex::new(BankSyncState::default()))
+}
+
+fn bank_refresh_lock() -> &'static tokio::sync::Mutex<()> {
+    BANK_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub(crate) fn sync_runtime_fallback_models(models: &[String]) {
+    let normalized = normalize_fingerprint_fallback_models(models.to_vec());
+    let cache = FALLBACK_MODELS_CACHE.get_or_init(|| StdMutex::new(Vec::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = normalized;
+}
+
+pub(crate) fn current_runtime_fallback_models() -> Vec<String> {
+    let cache = FALLBACK_MODELS_CACHE.get_or_init(|| StdMutex::new(Vec::new()));
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn compare_built_at(left: &str, right: &str) -> std::cmp::Ordering {
+    match (
+        chrono::DateTime::parse_from_rfc3339(left.trim()),
+        chrono::DateTime::parse_from_rfc3339(right.trim()),
+    ) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        _ => left.trim().cmp(right.trim()),
+    }
+}
+
+fn is_safe_chunk_filename(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= 256
+        && !part.contains("..")
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 fn resolve_mean_scales(raw: Vec<RawMeanScale>, floats: &[f32]) -> Result<Vec<MeanScale>, String> {
     raw.into_iter()
@@ -506,25 +631,29 @@ fn resolve_matrix(raw: Vec<EncodedFloats>, floats: &[f32]) -> Result<Vec<Vec<f64
     raw.into_iter().map(|v| v.resolve(floats)).collect()
 }
 
-fn decode_loaded_detector() -> Result<LoadedDetector, String> {
-    if DETECTOR_BYTES.len() < 4 {
-        return Err("内置指纹检测模型文件损坏".to_string());
+fn decode_detector_from_parts(
+    bank_meta_bytes: &[u8],
+    detector_bytes: &[u8],
+    source: &'static str,
+) -> Result<LoadedDetector, String> {
+    if detector_bytes.len() < 4 {
+        return Err("指纹检测模型文件损坏".to_string());
     }
     let header_len = u32::from_le_bytes([
-        DETECTOR_BYTES[0],
-        DETECTOR_BYTES[1],
-        DETECTOR_BYTES[2],
-        DETECTOR_BYTES[3],
+        detector_bytes[0],
+        detector_bytes[1],
+        detector_bytes[2],
+        detector_bytes[3],
     ]) as usize;
     let header_end = 4usize
         .checked_add(header_len)
         .ok_or_else(|| "指纹模型头长度无效".to_string())?;
     let data_start = header_end.div_ceil(4) * 4;
-    if data_start > DETECTOR_BYTES.len() || (DETECTOR_BYTES.len() - data_start) % 4 != 0 {
+    if data_start > detector_bytes.len() || (detector_bytes.len() - data_start) % 4 != 0 {
         return Err("指纹模型数据体长度无效".to_string());
     }
 
-    let float_bytes = &DETECTOR_BYTES[data_start..];
+    let float_bytes = &detector_bytes[data_start..];
     let count = float_bytes.len() / 4;
     let mut floats = Vec::with_capacity(count);
     for i in 0..count {
@@ -537,15 +666,15 @@ fn decode_loaded_detector() -> Result<LoadedDetector, String> {
         floats.push(f32::from_le_bytes(bits));
     }
 
-    let header_str = std::str::from_utf8(&DETECTOR_BYTES[4..header_end])
+    let header_str = std::str::from_utf8(&detector_bytes[4..header_end])
         .map_err(|e| format!("指纹模型头不是合法 UTF-8: {e}"))?;
     let raw: RawArtifact =
         serde_json::from_str(header_str).map_err(|e| format!("解析指纹模型头失败: {e}"))?;
-    let bank_meta: BankMetaFile =
-        serde_json::from_str(BANK_META_JSON).map_err(|e| format!("解析模型元数据失败: {e}"))?;
+    let bank_meta: BankMetaFile = serde_json::from_slice(bank_meta_bytes)
+        .map_err(|e| format!("解析模型元数据失败: {e}"))?;
     let response_counts = raw.response_counts.resolve(&floats)?;
 
-    if raw.schema != "shared-detector-v2"
+    if raw.schema != FINGERPRINT_BANK_DETECTOR_SCHEMA
         || bank_meta.built_at != raw.bank_built_at
         || bank_meta.models.len() != raw.model_ids.len()
         || bank_meta.models.len() != response_counts.len()
@@ -553,7 +682,7 @@ fn decode_loaded_detector() -> Result<LoadedDetector, String> {
             m.id == raw.model_ids[i] && (m.response_count as f64 - response_counts[i]).abs() < 0.5
         })
     {
-        return Err("内置参考模型元数据与检测器不匹配".to_string());
+        return Err("参考模型元数据与检测器不匹配".to_string());
     }
 
     let calibration = raw.calibration.and_then(|cal| {
@@ -593,6 +722,9 @@ fn decode_loaded_detector() -> Result<LoadedDetector, String> {
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(LoadedDetector {
+        built_at: bank_meta.built_at,
+        detector_sha256: sha256_hex(detector_bytes),
+        source,
         models: bank_meta.models,
         ranker: Ranker {
             head_params: resolve_mean_scales(raw.ranker.head_params, &floats)?,
@@ -644,11 +776,402 @@ fn decode_loaded_detector() -> Result<LoadedDetector, String> {
     })
 }
 
-fn detector() -> Result<&'static LoadedDetector, String> {
-    match LOADED_DETECTOR.get_or_init(decode_loaded_detector) {
-        Ok(loaded) => Ok(loaded),
-        Err(err) => Err(err.clone()),
+fn decode_bundled_detector() -> Result<Arc<LoadedDetector>, String> {
+    decode_detector_from_parts(BANK_META_JSON.as_bytes(), DETECTOR_BYTES, "bundled").map(Arc::new)
+}
+
+fn active_detector_lock() -> &'static RwLock<Result<Arc<LoadedDetector>, String>> {
+    ACTIVE_DETECTOR.get_or_init(|| RwLock::new(decode_bundled_detector()))
+}
+
+fn detector() -> Result<Arc<LoadedDetector>, String> {
+    let guard = active_detector_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clone()
+}
+
+fn replace_active_detector(loaded: Arc<LoadedDetector>) {
+    let mut guard = active_detector_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Ok(loaded);
+}
+
+fn fingerprint_bank_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(FINGERPRINT_BANK_CACHE_FILENAME)
+}
+
+fn pack_bank_cache(bundle_bytes: &[u8], detector_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let bundle_len =
+        u32::try_from(bundle_bytes.len()).map_err(|_| "指纹模型元数据过大".to_string())?;
+    let mut packed = Vec::with_capacity(4 + bundle_bytes.len() + detector_bytes.len());
+    packed.extend_from_slice(&bundle_len.to_le_bytes());
+    packed.extend_from_slice(bundle_bytes);
+    packed.extend_from_slice(detector_bytes);
+    Ok(packed)
+}
+
+fn unpack_bank_cache(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let len_bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    let bundle_len = u32::from_le_bytes(len_bytes) as usize;
+    let bundle_end = 4usize.checked_add(bundle_len)?;
+    let bundle = bytes.get(4..bundle_end)?;
+    let detector = bytes.get(bundle_end..)?;
+    if bundle.is_empty() || detector.is_empty() {
+        return None;
     }
+    Some((bundle, detector))
+}
+
+fn write_bank_cache_atomically(
+    path: &Path,
+    bundle_bytes: &[u8],
+    detector_bytes: &[u8],
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("无法解析指纹缓存目录: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("创建指纹缓存目录失败 {}: {e}", parent.display()))?;
+    let packed = pack_bank_cache(bundle_bytes, detector_bytes)?;
+    let tmp_path = parent.join(format!(
+        ".{}.tmp-{}",
+        FINGERPRINT_BANK_CACHE_FILENAME,
+        Uuid::new_v4()
+    ));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建指纹缓存临时文件失败: {e}"))?;
+        file.write_all(&packed)
+            .map_err(|e| format!("写入指纹缓存临时文件失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷盘指纹缓存临时文件失败: {e}"))?;
+        drop(file);
+        if fs::rename(&tmp_path, path).is_err() {
+            if path.exists() {
+                fs::remove_file(path)
+                    .map_err(|e| format!("移除旧指纹缓存失败: {e}"))?;
+            }
+            fs::rename(&tmp_path, path)
+                .map_err(|e| format!("替换指纹缓存失败: {e}"))?;
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+        .map_err(|e| format!("初始化 zstd 解压失败: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("解压指纹模型失败: {e}"))?;
+    if out.len() > max_bytes {
+        return Err("解压后的指纹模型体积超出安全上限".to_string());
+    }
+    Ok(out)
+}
+
+fn load_cached_bank_if_newer(data_dir: &Path) -> Result<bool, String> {
+    let cache_path = fingerprint_bank_cache_path(data_dir);
+    let Ok(bytes) = fs::read(&cache_path) else {
+        return Ok(false);
+    };
+    let Some((bundle_bytes, detector_bytes)) = unpack_bank_cache(&bytes) else {
+        log::warn!("FINGERPRINT_BANK action=cache_corrupt path={}", cache_path.display());
+        return Ok(false);
+    };
+    let cached = decode_detector_from_parts(bundle_bytes, detector_bytes, "cached")?;
+    let current = detector()?;
+    if compare_built_at(&cached.built_at, &current.built_at) == std::cmp::Ordering::Greater {
+        log::info!(
+            "FINGERPRINT_BANK action=load_cache built_at={} models={} (replaced bundled {})",
+            cached.built_at,
+            cached.models.len(),
+            current.built_at
+        );
+        replace_active_detector(Arc::new(cached));
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn build_bank_status(det: &LoadedDetector, updated: bool) -> FingerprintBankStatus {
+    let sync = bank_sync_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let gpt_model_count = det
+        .models
+        .iter()
+        .filter(|m| m.family.eq_ignore_ascii_case("gpt"))
+        .count();
+    FingerprintBankStatus {
+        built_at: det.built_at.clone(),
+        model_count: det.models.len(),
+        gpt_model_count,
+        source: det.source.to_string(),
+        detector_sha256: det.detector_sha256.clone(),
+        last_checked_at: sync.last_checked_at,
+        last_updated_at: sync.last_updated_at,
+        last_error: sync.last_error.clone(),
+        updated,
+    }
+}
+
+pub(crate) fn get_fingerprint_bank_status_internal() -> Result<FingerprintBankStatus, String> {
+    let det = detector()?;
+    Ok(build_bank_status(&det, false))
+}
+
+pub(crate) fn init_fingerprint_bank_on_startup(app: &AppHandle) {
+    if let Ok(store) = load_store(app) {
+        sync_runtime_fallback_models(&store.settings.fingerprint_fallback_models);
+    }
+    match app_paths::app_data_dir(app) {
+        Ok(data_dir) => {
+            if let Err(err) = load_cached_bank_if_newer(&data_dir) {
+                log::warn!("FINGERPRINT_BANK action=load_cache_failed err={err}");
+            }
+        }
+        Err(err) => {
+            log::warn!("FINGERPRINT_BANK action=resolve_data_dir_failed err={err}");
+        }
+    }
+}
+
+async fn download_bytes_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let mut stream = response.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("读取响应流失败: {e}"))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("远端指纹数据超出体积上限".to_string());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+enum MirrorRefreshOutcome {
+    UpToDate,
+    StaleMirror(String),
+    Updated(Arc<LoadedDetector>),
+}
+
+async fn try_refresh_bank_from_mirror(
+    client: &reqwest::Client,
+    mirror_base: &str,
+    current: &LoadedDetector,
+    cache_path: Option<&Path>,
+) -> Result<MirrorRefreshOutcome, String> {
+    let bundle_url = format!("{mirror_base}bundle.json");
+    let bundle_bytes = download_bytes_bounded(
+        client,
+        &bundle_url,
+        Duration::from_secs(FINGERPRINT_BANK_BUNDLE_TIMEOUT_SECS),
+        FINGERPRINT_BANK_MAX_BUNDLE_BYTES,
+    )
+    .await?;
+    let manifest: RemoteBundleManifest = serde_json::from_slice(&bundle_bytes)
+        .map_err(|e| format!("解析 bundle.json 失败: {e}"))?;
+    if manifest.schema != FINGERPRINT_BANK_DATA_SCHEMA
+        || manifest.detector_schema != FINGERPRINT_BANK_DETECTOR_SCHEMA
+    {
+        return Err(format!(
+            "远端指纹库 schema 不兼容: {}/{}",
+            manifest.schema, manifest.detector_schema
+        ));
+    }
+    let file_entry = manifest
+        .files
+        .get("shared_detector.bin")
+        .ok_or_else(|| "bundle.json 缺少 shared_detector.bin 条目".to_string())?;
+    if file_entry.parts.is_empty() {
+        return Err("bundle.json 缺少分片列表".to_string());
+    }
+
+    if file_entry
+        .sha256
+        .eq_ignore_ascii_case(&current.detector_sha256)
+    {
+        return Ok(MirrorRefreshOutcome::UpToDate);
+    }
+    if compare_built_at(&manifest.built_at, &current.built_at) == std::cmp::Ordering::Less {
+        return Ok(MirrorRefreshOutcome::StaleMirror(manifest.built_at));
+    }
+
+    let mut compressed = Vec::new();
+    for part in &file_entry.parts {
+        if !is_safe_chunk_filename(part) {
+            return Err(format!("非法分片文件名: {part}"));
+        }
+        let remaining = FINGERPRINT_BANK_MAX_COMPRESSED_BYTES.saturating_sub(compressed.len());
+        if remaining == 0 {
+            return Err("压缩指纹分片总大小超出上限".to_string());
+        }
+        let chunk_url = format!("{mirror_base}chunks/{part}");
+        let chunk = download_bytes_bounded(
+            client,
+            &chunk_url,
+            Duration::from_secs(FINGERPRINT_BANK_CHUNK_TIMEOUT_SECS),
+            remaining,
+        )
+        .await?;
+        compressed.extend_from_slice(&chunk);
+    }
+
+    let expected_sha = file_entry.sha256.clone();
+    let bundle_clone = bundle_bytes.clone();
+    let (detector_bytes, loaded) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, LoadedDetector), String> {
+        let detector_bytes = decompress_zstd_bounded(&compressed, FINGERPRINT_BANK_MAX_DETECTOR_BYTES)?;
+        let actual_sha = sha256_hex(&detector_bytes);
+        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+            return Err(format!(
+                "指纹模型 SHA-256 校验失败 (expected {expected_sha}, got {actual_sha})"
+            ));
+        }
+        let loaded = decode_detector_from_parts(&bundle_clone, &detector_bytes, "remote")?;
+        Ok((detector_bytes, loaded))
+    })
+    .await
+    .map_err(|e| format!("后台解码指纹模型失败: {e}"))??;
+
+    if let Some(path) = cache_path {
+        if let Err(err) = write_bank_cache_atomically(path, &bundle_bytes, &detector_bytes) {
+            log::warn!("FINGERPRINT_BANK action=write_cache_failed err={err}");
+        }
+    }
+
+    let arc = Arc::new(loaded);
+    replace_active_detector(arc.clone());
+    Ok(MirrorRefreshOutcome::Updated(arc))
+}
+
+pub(crate) async fn refresh_fingerprint_bank_internal(
+    app: Option<&AppHandle>,
+) -> Result<FingerprintBankStatus, String> {
+    let _refresh_guard = bank_refresh_lock().lock().await;
+    let current = detector()?;
+    let cache_path = app
+        .and_then(|handle| app_paths::app_data_dir(handle).ok())
+        .map(|dir| fingerprint_bank_cache_path(&dir));
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("codex-tools/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("创建指纹库更新 HTTP 客户端失败: {e}"))?;
+
+    let now = now_unix_seconds();
+    let mut errors = Vec::new();
+    let mut saw_up_to_date = false;
+
+    for mirror in FINGERPRINT_BANK_DATA_MIRRORS {
+        match try_refresh_bank_from_mirror(&client, mirror, &current, cache_path.as_deref()).await {
+            Ok(MirrorRefreshOutcome::Updated(loaded)) => {
+                {
+                    let mut sync = bank_sync_state()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    sync.last_checked_at = Some(now);
+                    sync.last_updated_at = Some(now);
+                    sync.last_error = None;
+                }
+                let status = build_bank_status(&loaded, true);
+                log::info!(
+                    "FINGERPRINT_BANK action=hot_reloaded mirror={} built_at={} models={}",
+                    mirror,
+                    status.built_at,
+                    status.model_count
+                );
+                if let Some(handle) = app {
+                    let _ = handle.emit(FINGERPRINT_BANK_UPDATED_EVENT, &status);
+                }
+                return Ok(status);
+            }
+            Ok(MirrorRefreshOutcome::UpToDate) => {
+                saw_up_to_date = true;
+                break;
+            }
+            Ok(MirrorRefreshOutcome::StaleMirror(mirror_built_at)) => {
+                log::info!(
+                    "FINGERPRINT_BANK action=skip_stale_mirror mirror={} remote_built_at={} local_built_at={}",
+                    mirror,
+                    mirror_built_at,
+                    current.built_at
+                );
+                saw_up_to_date = true;
+            }
+            Err(err) => {
+                log::warn!("FINGERPRINT_BANK action=mirror_failed mirror={} err={}", mirror, err);
+                errors.push(format!("{mirror}: {err}"));
+            }
+        }
+    }
+
+    if saw_up_to_date {
+        {
+            let mut sync = bank_sync_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sync.last_checked_at = Some(now);
+            sync.last_error = None;
+        }
+        return Ok(build_bank_status(&current, false));
+    }
+
+    let summary_err = format!("指纹库更新失败: {}", errors.join(" | "));
+    {
+        let mut sync = bank_sync_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sync.last_checked_at = Some(now);
+        sync.last_error = Some(summary_err.clone());
+    }
+    Err(summary_err)
+}
+
+pub(crate) fn start_fingerprint_bank_auto_update_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(FINGERPRINT_BANK_STARTUP_DELAY_SECS)).await;
+        loop {
+            match refresh_fingerprint_bank_internal(Some(&app)).await {
+                Ok(status) => {
+                    log::info!(
+                        "FINGERPRINT_BANK_SYNC updated={} built_at={} models={} source={}",
+                        status.updated,
+                        status.built_at,
+                        status.model_count,
+                        status.source
+                    );
+                }
+                Err(err) => {
+                    log::warn!("FINGERPRINT_BANK_SYNC failed: {err}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(FINGERPRINT_BANK_REFRESH_INTERVAL_SECS)).await;
+        }
+    });
 }
 
 pub(crate) fn parse_numbers(text: &str) -> Vec<u32> {
@@ -1188,6 +1711,10 @@ fn sequence_model_like(numbers: &[Vec<u32>]) -> bool {
         || median(&nearby) <= SEQ_LIMIT_NEARBY_PAIR_SHARE
 }
 
+fn minimum_numbers_for_expected(expected_count: usize) -> usize {
+    80usize.max((expected_count * 55).div_ceil(100))
+}
+
 pub(crate) fn analyze_outputs(
     outputs: &[OutputSample],
     allow_partial: bool,
@@ -1196,7 +1723,7 @@ pub(crate) fn analyze_outputs(
     let mut accepted = Vec::new();
     for output in outputs {
         let mut nums = parse_numbers(&output.text);
-        let minimum = 80usize.max((output.expected_count * 55).div_ceil(100));
+        let minimum = minimum_numbers_for_expected(output.expected_count);
         if nums.len() >= minimum {
             if output.expected_count > 0 && nums.len() > output.expected_count {
                 nums.truncate(output.expected_count);
@@ -1220,7 +1747,7 @@ pub(crate) fn analyze_outputs(
         });
     }
     let is_partial = used < 3;
-    if is_partial && (!allow_partial || outputs.len() > 3) {
+    if is_partial && !allow_partial {
         return Ok(DetectionAnalysis {
             decision: "unscorable",
             used_outputs: used,
@@ -1229,7 +1756,8 @@ pub(crate) fn analyze_outputs(
     }
 
     let ranking = rank_shared_numbers(&accepted, &det.ranker)?;
-    let probabilities = if !is_partial && outputs.len() == 3 {
+    // 校准温度 tau 基于 3 个有效样本拟合；只要有效样本数恰好为 3（哪怕期间有失败补采）均可正常校准。
+    let probabilities = if used == 3 {
         calibrate_ranking(&ranking, det.calibration.as_ref())
     } else {
         None
@@ -1290,30 +1818,22 @@ fn format_target_models_label(models: &[String]) -> String {
         .join("/")
 }
 
-fn bank_meta() -> Result<&'static BankMetaFile, String> {
-    static META: OnceLock<Result<BankMetaFile, String>> = OnceLock::new();
-    match META.get_or_init(|| {
-        serde_json::from_str(BANK_META_JSON).map_err(|e| format!("解析模型元数据失败: {e}"))
-    }) {
-        Ok(meta) => Ok(meta),
-        Err(err) => Err(err.clone()),
+fn is_model_in_detector_bank(model_id: &str, models: &[BankModelMeta]) -> bool {
+    let normalized = proxy_service::normalize_model_for_fingerprint(model_id);
+    if normalized.is_empty() {
+        return false;
     }
+    models.iter().any(|model| {
+        let bank_id = model.id.trim().to_ascii_lowercase();
+        bank_id == normalized
+            || ((normalized == "gpt-6.1-sol" || normalized == "gpt-6-astra")
+                && bank_id == "gpt-6-astra")
+    })
 }
 
 pub(crate) fn list_fingerprint_probe_model_options_internal(
 ) -> Result<Vec<FingerprintProbeModelOption>, String> {
-    let meta = bank_meta()?;
-    let bank_ids: HashSet<String> = meta
-        .models
-        .iter()
-        .map(|model| model.id.trim().to_ascii_lowercase())
-        .collect();
-    let is_in_bank = |model_id: &str| -> bool {
-        let normalized = proxy_service::normalize_model_for_fingerprint(model_id);
-        bank_ids.contains(&normalized)
-            || ((normalized == "gpt-6.1-sol" || normalized == "gpt-6-astra")
-                && bank_ids.contains("gpt-6-astra"))
-    };
+    let det = detector()?;
 
     let mut seen = HashSet::new();
     let mut options = Vec::new();
@@ -1324,13 +1844,13 @@ pub(crate) fn list_fingerprint_probe_model_options_internal(
             continue;
         }
         options.push(FingerprintProbeModelOption {
-            in_detector_bank: is_in_bank(&key),
+            in_detector_bank: is_model_in_detector_bank(&key, &det.models),
             display_name: model_id,
             id: key,
         });
     }
 
-    for model in meta.models.iter().rev() {
+    for model in det.models.iter().rev() {
         if !model.family.eq_ignore_ascii_case("gpt") {
             continue;
         }
@@ -1348,6 +1868,17 @@ pub(crate) fn list_fingerprint_probe_model_options_internal(
     Ok(options)
 }
 
+fn is_lower_tier_model_tag(normalized_id: &str, display_lower: &str) -> bool {
+    normalized_id.contains("5.")
+        || normalized_id.contains("luna")
+        || normalized_id.contains("4o")
+        || normalized_id.contains("mini")
+        || normalized_id.contains("nano")
+        || display_lower.contains("5.")
+        || display_lower.contains("luna")
+        || display_lower.contains("4o")
+}
+
 pub(crate) fn is_model_degraded(
     target_model: &str,
     detected_model_id: &str,
@@ -1356,11 +1887,7 @@ pub(crate) fn is_model_degraded(
     let target = proxy_service::normalize_model_for_fingerprint(target_model);
     let id = proxy_service::normalize_model_for_fingerprint(detected_model_id);
     let display = detected_display_name.trim().to_ascii_lowercase();
-    let target_is_lower_tier = target.contains("5.")
-        || target.contains("luna")
-        || target.contains("4o")
-        || target.contains("mini")
-        || target.contains("nano");
+    let target_is_lower_tier = is_lower_tier_model_tag(&target, &target);
     let bad_display = !target_is_lower_tier && (display.contains("5.") || display.contains("luna"));
     if target.contains("6.1-sol") || target.contains("gpt-6-astra") {
         let allowed = matches!(
@@ -1372,6 +1899,33 @@ pub(crate) fn is_model_degraded(
     id != target || bad_display
 }
 
+/// 评估目标模型是否降智：
+/// - 若目标模型在指纹库内，严格按 `is_model_degraded` 判定（`Some(true/false)`）；
+/// - 若目标模型未内置于指纹库（闭集分类器无法直接输出该模型 ID），仅在命中明确低配族时返回 `Some(true)`，
+///   其余情况返回 `None`（作为参考展示/uncertain，避免误停用新发布模型）。
+fn evaluate_model_degradation(
+    target_model: &str,
+    detected_model_id: &str,
+    detected_display_name: &str,
+    target_in_bank: bool,
+) -> Option<bool> {
+    if target_in_bank {
+        return Some(is_model_degraded(
+            target_model,
+            detected_model_id,
+            detected_display_name,
+        ));
+    }
+    let target = proxy_service::normalize_model_for_fingerprint(target_model);
+    let id = proxy_service::normalize_model_for_fingerprint(detected_model_id);
+    let display = detected_display_name.trim().to_ascii_lowercase();
+    if !is_lower_tier_model_tag(&target, &target) && is_lower_tier_model_tag(&id, &display) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 fn is_verdict_confident(top: &ModelScore, runner_up: Option<&ModelScore>) -> bool {
     let margin = runner_up.map(|r| top.score - r.score);
     if let Some(prob) = top.probability {
@@ -1380,6 +1934,114 @@ fn is_verdict_confident(top: &ModelScore, runner_up: Option<&ModelScore>) -> boo
     } else {
         margin.is_some_and(|m| m >= DEGRADED_MIN_MARGIN_UNCALIBRATED)
     }
+}
+
+fn is_normal_verdict_uncertain(
+    target_model: &str,
+    top: &ModelScore,
+    runner_up: Option<&ModelScore>,
+    mixed_routing: bool,
+) -> bool {
+    if mixed_routing {
+        return true;
+    }
+    if top
+        .probability
+        .is_some_and(|prob| prob < NORMAL_MIN_CONFIDENCE)
+    {
+        return true;
+    }
+    if let Some(ru) = runner_up {
+        let margin = top.score - ru.score;
+        if is_model_degraded(target_model, &ru.model, &ru.display_name)
+            && margin < NORMAL_MIN_MARGIN_VS_DEGRADED
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 纯本地单样本一致性检查：对每个有效样本单独打分，识别“部分样本正常、部分样本明显降智”的 A/B 混合路由。
+fn detect_mixed_sample_routing(
+    target_model: &str,
+    outputs: &[OutputSample],
+    target_in_bank: bool,
+) -> bool {
+    let Ok(det) = detector() else {
+        return false;
+    };
+    let mut accepted = Vec::new();
+    for output in outputs {
+        let mut nums = parse_numbers(&output.text);
+        let minimum = minimum_numbers_for_expected(output.expected_count);
+        if nums.len() >= minimum {
+            if output.expected_count > 0 && nums.len() > output.expected_count {
+                nums.truncate(output.expected_count);
+            }
+            accepted.push(nums);
+        }
+    }
+    if accepted.len() < 2 {
+        return false;
+    }
+
+    let mut strong_degraded_samples = 0usize;
+    let mut normal_samples = 0usize;
+    for seq in &accepted {
+        if !sequence_model_like(std::slice::from_ref(seq)) {
+            continue;
+        }
+        let Ok(ranking) = rank_shared_numbers(std::slice::from_ref(seq), &det.ranker) else {
+            continue;
+        };
+        if ranking.len() < 2 {
+            continue;
+        }
+        let mut best_idx = 0usize;
+        let mut second_idx = 1usize;
+        if ranking[second_idx] > ranking[best_idx] {
+            std::mem::swap(&mut best_idx, &mut second_idx);
+        }
+        for i in 2..ranking.len() {
+            if ranking[i] > ranking[best_idx] {
+                second_idx = best_idx;
+                best_idx = i;
+            } else if ranking[i] > ranking[second_idx] {
+                second_idx = i;
+            }
+        }
+        let top_meta = &det.models[best_idx];
+        let top_score = ranking[best_idx];
+        let margin = top_score - ranking[second_idx];
+        match evaluate_model_degradation(
+            target_model,
+            &top_meta.id,
+            &top_meta.display_name,
+            target_in_bank,
+        ) {
+            Some(true) => {
+                let id_norm = proxy_service::normalize_model_for_fingerprint(&top_meta.id);
+                let disp_lower = top_meta.display_name.to_ascii_lowercase();
+                let is_low_tier = is_lower_tier_model_tag(&id_norm, &disp_lower);
+                let strong = if is_low_tier {
+                    top_score >= MIXED_SAMPLE_LOW_TIER_MIN_SCORE
+                        && margin >= MIXED_SAMPLE_LOW_TIER_MIN_MARGIN
+                } else {
+                    top_score >= MIXED_SAMPLE_MIN_SCORE && margin >= MIXED_SAMPLE_MIN_MARGIN
+                };
+                if strong {
+                    strong_degraded_samples += 1;
+                }
+            }
+            Some(false) => {
+                normal_samples += 1;
+            }
+            None => {}
+        }
+    }
+
+    strong_degraded_samples >= 1 && normal_samples >= 1
 }
 
 pub(crate) fn is_fallback_model(detected_model_id: &str, fallback_models: &[String]) -> bool {
@@ -1495,6 +2157,16 @@ fn format_upstream_error(context: &str, raw: &str) -> String {
     format!("{context}: {}", truncate_for_error(raw.trim(), 220))
 }
 
+fn extract_sse_response_model(val: &Value) -> Option<String> {
+    val.get("response")
+        .and_then(|r| r.get("model"))
+        .or_else(|| val.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToString::to_string)
+}
+
 fn merge_model_probe(
     prev: Option<&ModelFingerprintProbe>,
     next: Option<&ModelFingerprintProbe>,
@@ -1512,25 +2184,53 @@ fn merge_model_probe(
     }
 }
 
-fn merge_fingerprint_summary(
+fn merge_fingerprint_summary_with_mode(
     prev: Option<&AccountFingerprintSummary>,
     next: &AccountFingerprintSummary,
+    preserve_untouched_models: bool,
 ) -> AccountFingerprintSummary {
     let Some(previous) = prev else {
         return next.clone();
     };
     let prev_probes = previous.resolved_probes();
     let next_probes = next.resolved_probes();
-    let merged_probes: Vec<ModelFingerprintProbe> = next_probes
-        .iter()
-        .filter_map(|next_probe| {
-            let prev_match = prev_probes
+
+    let merged_probes: Vec<ModelFingerprintProbe> = if preserve_untouched_models && !prev_probes.is_empty()
+    {
+        let mut out = Vec::with_capacity(prev_probes.len().max(next_probes.len()));
+        let mut matched_next_indices = HashSet::new();
+        for prev_probe in &prev_probes {
+            if let Some((idx, next_match)) = next_probes
                 .iter()
-                .copied()
-                .find(|p| p.target_model.eq_ignore_ascii_case(&next_probe.target_model));
-            merge_model_probe(prev_match, Some(next_probe))
-        })
-        .collect();
+                .enumerate()
+                .find(|(_, p)| p.target_model.eq_ignore_ascii_case(&prev_probe.target_model))
+            {
+                matched_next_indices.insert(idx);
+                if let Some(merged) = merge_model_probe(Some(prev_probe), Some(next_match)) {
+                    out.push(merged);
+                }
+            } else {
+                out.push((*prev_probe).clone());
+            }
+        }
+        for (idx, next_probe) in next_probes.iter().enumerate() {
+            if !matched_next_indices.contains(&idx) {
+                out.push((*next_probe).clone());
+            }
+        }
+        out
+    } else {
+        next_probes
+            .iter()
+            .filter_map(|next_probe| {
+                let prev_match = prev_probes
+                    .iter()
+                    .copied()
+                    .find(|p| p.target_model.eq_ignore_ascii_case(&next_probe.target_model));
+                merge_model_probe(prev_match, Some(next_probe))
+            })
+            .collect()
+    };
 
     if next.error.is_some() && next.detected_model.is_empty() && !previous.detected_model.is_empty()
     {
@@ -1538,13 +2238,14 @@ fn merge_fingerprint_summary(
             .iter()
             .any(|probe| !probe.detected_model.is_empty());
         if merged_preserved_detection {
-            return AccountFingerprintSummary {
-                error: next.error.clone(),
-                probes: merged_probes,
-                sol: None,
-                astra: None,
-                ..previous.clone()
-            };
+            let mut composed = compose_account_summary(merged_probes);
+            composed.checked_at = previous.checked_at;
+            composed.error = next.error.clone();
+            composed.auto_disabled_by_fingerprint = previous.auto_disabled_by_fingerprint;
+            composed.auto_disabled_at = previous.auto_disabled_at;
+            composed.recovery_attempts = previous.recovery_attempts;
+            composed.next_recovery_at = previous.next_recovery_at;
+            return composed;
         }
         return AccountFingerprintSummary {
             error: next.error.clone(),
@@ -1552,18 +2253,122 @@ fn merge_fingerprint_summary(
         };
     }
 
-    AccountFingerprintSummary {
-        probes: merged_probes,
-        sol: None,
-        astra: None,
-        ..next.clone()
+    if merged_probes.is_empty() {
+        return next.clone();
     }
+
+    let mut composed = compose_account_summary(merged_probes);
+    composed.checked_at = next.checked_at;
+    composed.auto_disabled_by_fingerprint = next.auto_disabled_by_fingerprint;
+    composed.auto_disabled_at = next.auto_disabled_at;
+    composed.recovery_attempts = next.recovery_attempts;
+    composed.next_recovery_at = next.next_recovery_at;
+    composed
+}
+
+fn merge_fingerprint_summary(
+    prev: Option<&AccountFingerprintSummary>,
+    next: &AccountFingerprintSummary,
+) -> AccountFingerprintSummary {
+    merge_fingerprint_summary_with_mode(prev, next, false)
+}
+
+/// 当用户修改 `fingerprint_fallback_models` 后，立即对已缓存的指纹摘要重算 `fallback_matched` 与停用状态，
+/// 无需重新消耗额度探测。返回需要清理运行时隔离或状态变更的账号 key 列表。
+pub(crate) fn reconcile_fingerprints_with_fallback_models(store: &mut AccountsStore) -> Vec<String> {
+    let fallback_models =
+        normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models.clone());
+    sync_runtime_fallback_models(&fallback_models);
+
+    let now = now_unix_seconds();
+    let mut changed_keys = Vec::new();
+    let mut enable_keys = Vec::new();
+    let mut disable_keys = Vec::new();
+
+    for (account_key, summary) in &mut store.settings.account_fingerprints {
+        let prev_blocking = summary.has_blocking_degradation();
+        let prev_fallback_only = summary.degraded && summary.fallback_matched;
+
+        let mut probes: Vec<ModelFingerprintProbe> = summary
+            .resolved_probes()
+            .into_iter()
+            .cloned()
+            .collect();
+        if !probes.is_empty() {
+            for probe in &mut probes {
+                probe.fallback_matched = probe.degraded
+                    && !probe.skipped
+                    && is_fallback_model(&probe.detected_model_id, &fallback_models);
+            }
+            let recomposed = compose_account_summary(probes);
+            summary.degraded = recomposed.degraded;
+            summary.uncertain = recomposed.uncertain;
+            summary.fallback_matched = recomposed.fallback_matched;
+            summary.detected_model = recomposed.detected_model;
+            summary.detected_model_id = recomposed.detected_model_id;
+            summary.confidence = recomposed.confidence;
+            summary.score = recomposed.score;
+            summary.runner_up_model = recomposed.runner_up_model;
+            summary.runner_up_score = recomposed.runner_up_score;
+            summary.probes = recomposed.probes;
+            summary.sol = None;
+            summary.astra = None;
+        } else {
+            summary.fallback_matched = summary.degraded
+                && is_fallback_model(&summary.detected_model_id, &fallback_models);
+        }
+
+        let next_blocking = summary.has_blocking_degradation();
+        if summary.auto_disabled_by_fingerprint && !next_blocking {
+            clear_recovery_schedule(summary);
+            enable_keys.push(account_key.clone());
+            changed_keys.push(account_key.clone());
+        } else if !prev_blocking && prev_fallback_only && next_blocking {
+            summary.auto_disabled_by_fingerprint = true;
+            summary.auto_disabled_at = Some(now);
+            summary.recovery_attempts = 0;
+            disable_keys.push(account_key.clone());
+            changed_keys.push(account_key.clone());
+        }
+    }
+
+    for account_key in &enable_keys {
+        for account in &mut store.accounts {
+            if account.account_key() == *account_key {
+                account.api_proxy_enabled = true;
+                account.updated_at = now;
+            }
+        }
+        clear_account_runtime_quarantine(account_key);
+    }
+
+    for account_key in &disable_keys {
+        let rep_usage = store
+            .accounts
+            .iter()
+            .filter(|a| a.account_key() == *account_key)
+            .find_map(|a| a.usage.clone());
+        for account in &mut store.accounts {
+            if account.account_key() == *account_key {
+                account.api_proxy_enabled = false;
+                account.updated_at = now;
+            }
+        }
+        if let Some(summary) = store.settings.account_fingerprints.get_mut(account_key) {
+            summary.next_recovery_at = Some(compute_next_recovery_at(now, 0, rep_usage.as_ref()));
+        }
+    }
+
+    changed_keys
 }
 
 struct SampleAttemptResult {
     text: String,
     ttft_ms: Option<u64>,
     auth_json: Value,
+    response_model: Option<String>,
+    hard_mismatch: bool,
+    invalid_reason: Option<String>,
 }
 
 async fn run_single_sample(
@@ -1657,6 +2462,9 @@ async fn run_single_sample(
         let mut total_bytes = 0usize;
         let mut text = String::new();
         let mut ttft_ms = None;
+        let mut response_model: Option<String> = None;
+        let mut hard_mismatch = false;
+        let mut invalid_reason: Option<String> = None;
         let mut saw_text_delta = false;
         let mut retryable_overload = None;
         let mut terminal_error = None;
@@ -1686,6 +2494,15 @@ async fn run_single_sample(
                 let Ok(val) = serde_json::from_str::<Value>(&event.data) else {
                     continue;
                 };
+                if let Some(rm) = extract_sse_response_model(&val) {
+                    if proxy_service::is_upstream_response_model_degraded(target_model, &rm) {
+                        response_model = Some(rm);
+                        hard_mismatch = true;
+                        finished = true;
+                        break;
+                    }
+                    response_model = Some(rm);
+                }
                 let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "response.output_text.delta" => {
@@ -1705,6 +2522,18 @@ async fn run_single_sample(
                                 text.push_str(full);
                             }
                         }
+                    }
+                    "response.refusal.delta" | "response.refusal.done" => {
+                        invalid_reason = Some("模型拒绝回答指纹采样提示".to_string());
+                        finished = true;
+                    }
+                    "response.incomplete" => {
+                        let reason = val
+                            .pointer("/response/incomplete_details/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("incomplete");
+                        invalid_reason = Some(format!("采样响应未正常完成 ({reason})"));
+                        finished = true;
                     }
                     "response.completed" | "response.done" => {
                         if text.is_empty() {
@@ -1726,6 +2555,10 @@ async fn run_single_sample(
                         finished = true;
                     }
                     _ => {}
+                }
+
+                if finished {
+                    break;
                 }
 
                 if parse_numbers(&text).len() >= challenge.expected_count
@@ -1751,6 +2584,14 @@ async fn run_single_sample(
         if !finished {
             for event in decoder.finish() {
                 if let Ok(val) = serde_json::from_str::<Value>(&event.data) {
+                    if let Some(rm) = extract_sse_response_model(&val) {
+                        if proxy_service::is_upstream_response_model_degraded(target_model, &rm) {
+                            response_model = Some(rm);
+                            hard_mismatch = true;
+                        } else if response_model.is_none() {
+                            response_model = Some(rm);
+                        }
+                    }
                     if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                         text.push_str(delta);
                     }
@@ -1762,10 +2603,54 @@ async fn run_single_sample(
             text,
             ttft_ms,
             auth_json,
+            response_model,
+            hard_mismatch,
+            invalid_reason,
         });
     }
 
     Err("指纹探测重试次数已耗尽".to_string())
+}
+
+/// 借鉴 Ikaleio/dubias `63661b9`：对单次“软失败”样本（拒答、未完成、有效数字不足）自动间隔 1s 重试 1 次。
+async fn run_single_sample_with_invalid_retry(
+    app: &AppHandle,
+    state: &AppState,
+    account_key: &str,
+    mut auth_json: Value,
+    client: &reqwest::Client,
+    target_model: &str,
+    challenge: &ChallengeSpec,
+) -> Result<SampleAttemptResult, String> {
+    let minimum = minimum_numbers_for_expected(challenge.expected_count);
+    let mut last_sample: Option<SampleAttemptResult> = None;
+
+    for retry in 0..=PROBE_INVALID_SAMPLE_RETRIES {
+        let sample = run_single_sample(
+            app,
+            state,
+            account_key,
+            auth_json.clone(),
+            client,
+            target_model,
+            challenge,
+        )
+        .await?;
+        auth_json = sample.auth_json.clone();
+        if sample.hard_mismatch {
+            return Ok(sample);
+        }
+        let valid_count = parse_numbers(&sample.text).len();
+        if valid_count >= minimum && sample.invalid_reason.is_none() {
+            return Ok(sample);
+        }
+        last_sample = Some(sample);
+        if retry < PROBE_INVALID_SAMPLE_RETRIES {
+            tokio::time::sleep(Duration::from_millis(PROBE_INVALID_SAMPLE_RETRY_DELAY_MS)).await;
+        }
+    }
+
+    Ok(last_sample.expect("at least one sample attempt ran"))
 }
 
 fn emit_progress(app: &AppHandle, event: AccountFingerprintProgressEvent) {
@@ -1800,6 +2685,10 @@ fn error_model_probe(
         score: None,
         runner_up_model: None,
         runner_up_score: None,
+        margin: None,
+        upstream_response_model: None,
+        hard_mismatch: false,
+        mixed_routing: false,
         valid_samples,
         total_samples,
         ttft_ms,
@@ -1821,6 +2710,10 @@ fn skipped_model_probe(target_model: &str) -> ModelFingerprintProbe {
         score: None,
         runner_up_model: None,
         runner_up_score: None,
+        margin: None,
+        upstream_response_model: None,
+        hard_mismatch: false,
+        mixed_routing: false,
         valid_samples: 0,
         total_samples: 0,
         ttft_ms: None,
@@ -1828,11 +2721,59 @@ fn skipped_model_probe(target_model: &str) -> ModelFingerprintProbe {
     }
 }
 
-fn should_early_accept_two_samples(outputs: &[OutputSample]) -> bool {
+fn hard_mismatch_model_probe(
+    target_model: &str,
+    response_model: &str,
+    fallback_models: &[String],
+    total_samples: usize,
+    ttft_ms: Option<u64>,
+) -> ModelFingerprintProbe {
+    let normalized = proxy_service::normalize_model_for_fingerprint(response_model);
+    let detected_id = if normalized.is_empty() {
+        response_model.trim().to_ascii_lowercase()
+    } else {
+        normalized
+    };
+    let fallback_matched = is_fallback_model(&detected_id, fallback_models);
+    ModelFingerprintProbe {
+        target_model: target_model.to_string(),
+        effort: PROBE_REASONING_EFFORT.to_string(),
+        degraded: true,
+        uncertain: false,
+        fallback_matched,
+        skipped: false,
+        detected_model: response_model.trim().to_string(),
+        detected_model_id: detected_id,
+        confidence: Some(1.0),
+        score: None,
+        runner_up_model: None,
+        runner_up_score: None,
+        margin: None,
+        upstream_response_model: Some(response_model.trim().to_string()),
+        hard_mismatch: true,
+        mixed_routing: false,
+        valid_samples: 0,
+        total_samples: total_samples.max(1),
+        ttft_ms,
+        error: None,
+    }
+}
+
+fn should_early_accept_two_samples_for_target(
+    target_model: &str,
+    outputs: &[OutputSample],
+) -> bool {
     if outputs.len() != FAST_PATH_MIN_SAMPLES {
         return false;
     }
     if outputs.iter().any(|sample| sample.text.trim().is_empty()) {
+        return false;
+    }
+    let Ok(det) = detector() else {
+        return false;
+    };
+    let target_in_bank = is_model_in_detector_bank(target_model, &det.models);
+    if !target_in_bank {
         return false;
     }
     let Ok(analysis) = analyze_outputs(outputs, true) else {
@@ -1841,9 +2782,28 @@ fn should_early_accept_two_samples(outputs: &[OutputSample]) -> bool {
     if analysis.used_outputs != FAST_PATH_MIN_SAMPLES || analysis.results.len() < 2 {
         return false;
     }
+    if detect_mixed_sample_routing(target_model, outputs, target_in_bank) {
+        return false;
+    }
     let top = &analysis.results[0];
     let runner_up = &analysis.results[1];
-    top.score >= FAST_PATH_MIN_SCORE && (top.score - runner_up.score) >= FAST_PATH_MIN_MARGIN
+    if top.score < FAST_PATH_MIN_SCORE || (top.score - runner_up.score) < FAST_PATH_MIN_MARGIN {
+        return false;
+    }
+    let raw_degraded = is_model_degraded(target_model, &top.model, &top.display_name);
+    if !raw_degraded {
+        return true;
+    }
+    // 准备判降智时，仅在命中明确低配族（luna/5.x/4o/mini/nano）时允许 2 样本早停；
+    // 同代相近版本（如 6.3 -> 6.2）至少采满 3 样本获取校准概率，避免无置信度误停用。
+    let top_id = proxy_service::normalize_model_for_fingerprint(&top.model);
+    let top_disp = top.display_name.to_ascii_lowercase();
+    is_lower_tier_model_tag(&top_id, &top_disp)
+}
+
+#[cfg(test)]
+fn should_early_accept_two_samples(outputs: &[OutputSample]) -> bool {
+    should_early_accept_two_samples_for_target("gpt-6.1-sol", outputs)
 }
 
 async fn probe_single_model_for_account(
@@ -1863,35 +2823,137 @@ async fn probe_single_model_for_account(
     let challenges = generate_challenges(max_samples);
     let mut outputs = Vec::with_capacity(max_samples);
     let mut ttfts = Vec::with_capacity(max_samples);
-    let mut last_error = None;
-    let mut fatal_error = None;
+    let mut last_error: Option<String> = None;
+    let mut fatal_error: Option<String> = None;
+    let mut observed_response_model: Option<String> = None;
+    let mut hard_mismatch_model: Option<String> = None;
 
-    for (idx, challenge) in challenges.iter().take(PROBE_SAMPLE_COUNT).enumerate() {
-        emit_progress(
-            app,
-            AccountFingerprintProgressEvent {
-                account_key: account_key.to_string(),
-                status: "probing".to_string(),
-                completed_samples: progress_offset + idx,
-                total_samples,
-                message: Some(format!(
-                    "{short_label} 采样 {}/{}",
-                    idx + 1,
-                    PROBE_SAMPLE_COUNT
-                )),
-                summary: None,
-                api_proxy_enabled: None,
-                trigger: trigger.map(str::to_string),
-            },
-        );
-        match run_single_sample(
+    // 前 2 个样本并发探测，首轮耗时减半（同时缩短非流式同步哨兵复检延迟）。
+    emit_progress(
+        app,
+        AccountFingerprintProgressEvent {
+            account_key: account_key.to_string(),
+            status: "probing".to_string(),
+            completed_samples: progress_offset,
+            total_samples,
+            message: Some(format!("{short_label} 并发采样 1-2/{PROBE_SAMPLE_COUNT}")),
+            summary: None,
+            api_proxy_enabled: None,
+            trigger: trigger.map(str::to_string),
+        },
+    );
+    let (res0, res1) = tokio::join!(
+        run_single_sample_with_invalid_retry(
             app,
             state,
             account_key,
             auth_json.clone(),
             client,
             target_model,
-            challenge,
+            &challenges[0],
+        ),
+        run_single_sample_with_invalid_retry(
+            app,
+            state,
+            account_key,
+            auth_json.clone(),
+            client,
+            target_model,
+            &challenges[1],
+        ),
+    );
+
+    for (idx, res) in [(0usize, res0), (1usize, res1)] {
+        match res {
+            Ok(sample) => {
+                auth_json = sample.auth_json;
+                if let Some(t) = sample.ttft_ms {
+                    ttfts.push(t);
+                }
+                if let Some(rm) = sample.response_model {
+                    if sample.hard_mismatch && hard_mismatch_model.is_none() {
+                        hard_mismatch_model = Some(rm.clone());
+                    }
+                    observed_response_model = Some(rm);
+                }
+                if let Some(reason) = sample.invalid_reason {
+                    last_error = Some(reason);
+                }
+                outputs.push(OutputSample {
+                    text: sample.text,
+                    expected_count: challenges[idx].expected_count,
+                });
+            }
+            Err(err) => {
+                if is_fatal_account_probe_error(&err) && fatal_error.is_none() {
+                    fatal_error = Some(err.clone());
+                }
+                last_error = Some(err);
+                outputs.push(OutputSample {
+                    text: String::new(),
+                    expected_count: challenges[idx].expected_count,
+                });
+            }
+        }
+    }
+
+    let avg_ttft_of = |vals: &[u64]| -> Option<u64> {
+        if vals.is_empty() {
+            None
+        } else {
+            Some(vals.iter().sum::<u64>() / vals.len() as u64)
+        }
+    };
+
+    if let Some(fatal) = fatal_error.as_ref() {
+        return (
+            error_model_probe(target_model, 0, outputs.len(), avg_ttft_of(&ttfts), fatal.clone()),
+            auth_json,
+            fatal_error,
+        );
+    }
+
+    if let Some(rm) = hard_mismatch_model.as_deref() {
+        return (
+            hard_mismatch_model_probe(
+                target_model,
+                rm,
+                fallback_models,
+                outputs.len(),
+                avg_ttft_of(&ttfts),
+            ),
+            auth_json,
+            None,
+        );
+    }
+
+    let early_accepted = last_error.is_none()
+        && should_early_accept_two_samples_for_target(target_model, &outputs);
+
+    if !early_accepted {
+        emit_progress(
+            app,
+            AccountFingerprintProgressEvent {
+                account_key: account_key.to_string(),
+                status: "probing".to_string(),
+                completed_samples: progress_offset + FAST_PATH_MIN_SAMPLES,
+                total_samples,
+                message: Some(format!(
+                    "{short_label} 采样 {PROBE_SAMPLE_COUNT}/{PROBE_SAMPLE_COUNT}"
+                )),
+                summary: None,
+                api_proxy_enabled: None,
+                trigger: trigger.map(str::to_string),
+            },
+        );
+        match run_single_sample_with_invalid_retry(
+            app,
+            state,
+            account_key,
+            auth_json.clone(),
+            client,
+            target_model,
+            &challenges[2],
         )
         .await
         {
@@ -1900,42 +2962,83 @@ async fn probe_single_model_for_account(
                 if let Some(t) = sample.ttft_ms {
                     ttfts.push(t);
                 }
+                if let Some(rm) = sample.response_model {
+                    if sample.hard_mismatch && hard_mismatch_model.is_none() {
+                        hard_mismatch_model = Some(rm.clone());
+                    }
+                    observed_response_model = Some(rm);
+                }
+                if let Some(reason) = sample.invalid_reason {
+                    last_error = Some(reason);
+                }
                 outputs.push(OutputSample {
                     text: sample.text,
-                    expected_count: challenge.expected_count,
+                    expected_count: challenges[2].expected_count,
                 });
-                if idx + 1 == FAST_PATH_MIN_SAMPLES
-                    && last_error.is_none()
-                    && should_early_accept_two_samples(&outputs)
-                {
-                    break;
-                }
             }
             Err(err) => {
                 if is_fatal_account_probe_error(&err) {
                     fatal_error = Some(err.clone());
-                    last_error = Some(err);
-                    break;
                 }
                 last_error = Some(err);
                 outputs.push(OutputSample {
                     text: String::new(),
-                    expected_count: challenge.expected_count,
+                    expected_count: challenges[2].expected_count,
                 });
             }
         }
     }
 
-    if fatal_error.is_none() && outputs.len() == PROBE_SAMPLE_COUNT {
+    if let Some(fatal) = fatal_error.as_ref() {
+        return (
+            error_model_probe(target_model, 0, outputs.len(), avg_ttft_of(&ttfts), fatal.clone()),
+            auth_json,
+            fatal_error,
+        );
+    }
+
+    if let Some(rm) = hard_mismatch_model.as_deref() {
+        return (
+            hard_mismatch_model_probe(
+                target_model,
+                rm,
+                fallback_models,
+                outputs.len(),
+                avg_ttft_of(&ttfts),
+            ),
+            auth_json,
+            None,
+        );
+    }
+
+    let target_in_bank = detector()
+        .map(|det| is_model_in_detector_bank(target_model, &det.models))
+        .unwrap_or(true);
+
+    if outputs.len() == PROBE_SAMPLE_COUNT {
+        let mixed_initial = detect_mixed_sample_routing(target_model, &outputs, target_in_bank);
         let needs_extra = analyze_outputs(&outputs, true)
             .ok()
-            .and_then(|analysis| {
-                let top = analysis.results.first()?;
+            .map(|analysis| {
+                if analysis.used_outputs < PROBE_SAMPLE_COUNT {
+                    return true;
+                }
+                let Some(top) = analysis.results.first() else {
+                    return false;
+                };
                 let runner_up = analysis.results.get(1);
-                Some(
-                    is_model_degraded(target_model, &top.model, &top.display_name)
-                        && !is_verdict_confident(top, runner_up),
-                )
+                match evaluate_model_degradation(
+                    target_model,
+                    &top.model,
+                    &top.display_name,
+                    target_in_bank,
+                ) {
+                    Some(true) => !is_verdict_confident(top, runner_up),
+                    Some(false) => {
+                        is_normal_verdict_uncertain(target_model, top, runner_up, mixed_initial)
+                    }
+                    None => false,
+                }
             })
             .unwrap_or(false);
         if needs_extra {
@@ -1954,7 +3057,7 @@ async fn probe_single_model_for_account(
                         trigger: trigger.map(str::to_string),
                     },
                 );
-                match run_single_sample(
+                match run_single_sample_with_invalid_retry(
                     app,
                     state,
                     account_key,
@@ -1970,17 +3073,49 @@ async fn probe_single_model_for_account(
                         if let Some(t) = sample.ttft_ms {
                             ttfts.push(t);
                         }
+                        if let Some(rm) = sample.response_model {
+                            if sample.hard_mismatch && hard_mismatch_model.is_none() {
+                                hard_mismatch_model = Some(rm.clone());
+                            }
+                            observed_response_model = Some(rm);
+                        }
+                        if let Some(reason) = sample.invalid_reason {
+                            last_error = Some(reason);
+                        }
                         outputs.push(OutputSample {
                             text: sample.text,
                             expected_count: challenge.expected_count,
                         });
+                        if hard_mismatch_model.is_some() {
+                            break;
+                        }
                         if let Ok(analysis) = analyze_outputs(&outputs, true) {
-                            if let Some(top) = analysis.results.first() {
-                                let runner_up = analysis.results.get(1);
-                                let still_degraded =
-                                    is_model_degraded(target_model, &top.model, &top.display_name);
-                                if !still_degraded || is_verdict_confident(top, runner_up) {
-                                    break;
+                            if analysis.used_outputs >= PROBE_SAMPLE_COUNT {
+                                if let Some(top) = analysis.results.first() {
+                                    let runner_up = analysis.results.get(1);
+                                    let mixed_now = detect_mixed_sample_routing(
+                                        target_model,
+                                        &outputs,
+                                        target_in_bank,
+                                    );
+                                    let settled = match evaluate_model_degradation(
+                                        target_model,
+                                        &top.model,
+                                        &top.display_name,
+                                        target_in_bank,
+                                    ) {
+                                        Some(true) => is_verdict_confident(top, runner_up),
+                                        Some(false) => !is_normal_verdict_uncertain(
+                                            target_model,
+                                            top,
+                                            runner_up,
+                                            mixed_now,
+                                        ),
+                                        None => true,
+                                    };
+                                    if settled {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2002,11 +3137,7 @@ async fn probe_single_model_for_account(
         }
     }
 
-    let avg_ttft = if ttfts.is_empty() {
-        None
-    } else {
-        Some(ttfts.iter().sum::<u64>() / ttfts.len() as u64)
-    };
+    let avg_ttft = avg_ttft_of(&ttfts);
 
     if let Some(fatal) = fatal_error.as_ref() {
         return (
@@ -2016,15 +3147,35 @@ async fn probe_single_model_for_account(
         );
     }
 
+    if let Some(rm) = hard_mismatch_model.as_deref() {
+        return (
+            hard_mismatch_model_probe(target_model, rm, fallback_models, outputs.len(), avg_ttft),
+            auth_json,
+            None,
+        );
+    }
+
     let attempted_samples = outputs.len().max(1);
+    let mixed_routing = detect_mixed_sample_routing(target_model, &outputs, target_in_bank);
     let probe = match analyze_outputs(&outputs, true) {
         Ok(analysis) if !analysis.results.is_empty() => {
             let top = &analysis.results[0];
             let runner_up = analysis.results.get(1);
-            let raw_degraded = is_model_degraded(target_model, &top.model, &top.display_name);
+            let margin = runner_up.map(|r| top.score - r.score);
             let confident = is_verdict_confident(top, runner_up);
-            let uncertain = raw_degraded && !confident;
-            let degraded = raw_degraded && confident;
+            let (degraded, uncertain) = match evaluate_model_degradation(
+                target_model,
+                &top.model,
+                &top.display_name,
+                target_in_bank,
+            ) {
+                Some(true) => (confident, !confident),
+                Some(false) => (
+                    false,
+                    is_normal_verdict_uncertain(target_model, top, runner_up, mixed_routing),
+                ),
+                None => (false, true),
+            };
             let fallback_matched = degraded && is_fallback_model(&top.model, fallback_models);
             ModelFingerprintProbe {
                 target_model: target_model.to_string(),
@@ -2039,6 +3190,10 @@ async fn probe_single_model_for_account(
                 score: Some(top.score),
                 runner_up_model: runner_up.map(|r| r.display_name.clone()),
                 runner_up_score: runner_up.map(|r| r.score),
+                margin,
+                upstream_response_model: observed_response_model,
+                hard_mismatch: false,
+                mixed_routing,
                 valid_samples: analysis.used_outputs,
                 total_samples: attempted_samples,
                 ttft_ms: avg_ttft,
@@ -2369,16 +3524,19 @@ fn quota_deferral_until(usage: Option<&UsageSnapshot>, now: i64) -> Option<i64> 
     }
 }
 
-fn window_reset_since(window: Option<&UsageWindow>, prev_checked_at: i64, now: i64) -> bool {
+fn window_reset_since(
+    window: Option<&UsageWindow>,
+    max_used_percent: f64,
+    prev_checked_at: i64,
+    now: i64,
+) -> bool {
     let Some(window) = window else {
         return false;
     };
     let Some(reset_at) = window.reset_at else {
         return false;
     };
-    if window.used_percent.is_finite()
-        && window.used_percent >= RECOVERY_MAX_FIVE_HOUR_USED_PERCENT
-    {
+    if window.used_percent.is_finite() && window.used_percent >= max_used_percent {
         return false;
     }
     if prev_checked_at < reset_at && reset_at.saturating_add(RECOVERY_WINDOW_RESET_LEAD_SECS) <= now
@@ -2408,8 +3566,17 @@ fn window_reset_allows_early_recovery(
     if quota_deferral_until(Some(usage), now).is_some() {
         return false;
     }
-    window_reset_since(usage.five_hour.as_ref(), prev_checked_at, now)
-        || window_reset_since(usage.one_week.as_ref(), prev_checked_at, now)
+    window_reset_since(
+        usage.five_hour.as_ref(),
+        RECOVERY_MAX_FIVE_HOUR_USED_PERCENT,
+        prev_checked_at,
+        now,
+    ) || window_reset_since(
+        usage.one_week.as_ref(),
+        RECOVERY_MAX_ONE_WEEK_USED_PERCENT,
+        prev_checked_at,
+        now,
+    )
 }
 
 fn compute_next_recovery_at(now: i64, attempts: u32, usage: Option<&UsageSnapshot>) -> i64 {
@@ -2497,11 +3664,40 @@ fn clear_recovery_schedule(summary: &mut AccountFingerprintSummary) {
     summary.next_recovery_at = None;
 }
 
+/// 仅当本次探测中**所有非跳过模型均无报错、有效识别、且未触发阻塞降智/置信度不足**，
+/// 并且合并后摘要也不再存在阻塞降智/uncertain 时，才允许自动重新启用已停用账号。
+fn can_reenable_from_probe(
+    summary: &AccountFingerprintSummary,
+    stored: &AccountFingerprintSummary,
+) -> bool {
+    if summary.error.is_some()
+        || summary.uncertain
+        || summary.has_blocking_degradation()
+        || stored.uncertain
+        || stored.has_blocking_degradation()
+    {
+        return false;
+    }
+    let probes = summary.resolved_probes();
+    if probes.is_empty() {
+        return !summary.detected_model.is_empty();
+    }
+    let active: Vec<&ModelFingerprintProbe> = probes.into_iter().filter(|p| !p.skipped).collect();
+    !active.is_empty()
+        && active.iter().all(|p| {
+            p.error.is_none()
+                && !p.detected_model.is_empty()
+                && !p.uncertain
+                && (!p.degraded || p.fallback_matched)
+        })
+}
+
 async fn persist_probe_outcome(
     app: &AppHandle,
     state: &AppState,
     account_key: &str,
     summary: &AccountFingerprintSummary,
+    preserve_untouched_models: bool,
 ) -> Result<(Option<bool>, AccountFingerprintSummary), String> {
     let (final_enabled, stored_summary, any_fresh_valid) = {
         let _guard = state.store_lock.lock().await;
@@ -2521,7 +3717,11 @@ async fn persist_probe_outcome(
             .filter(|account| account.account_key() == account_key)
             .find_map(|account| account.usage.clone());
 
-        let mut stored = merge_fingerprint_summary(prev_summary.as_ref(), summary);
+        let mut stored = merge_fingerprint_summary_with_mode(
+            prev_summary.as_ref(),
+            summary,
+            preserve_untouched_models,
+        );
 
         let any_fresh_valid = summary
             .resolved_probes()
@@ -2530,6 +3730,7 @@ async fn persist_probe_outcome(
             || (summary.error.is_none() && !summary.detected_model.is_empty());
 
         let blocking_degraded = summary.has_blocking_degradation();
+        let all_clean = can_reenable_from_probe(summary, &stored);
         let now = summary.checked_at;
         let resolved_enabled = if any_fresh_valid && blocking_degraded {
             for account in &mut store.accounts {
@@ -2560,7 +3761,7 @@ async fn persist_probe_outcome(
                 representative_usage.as_ref(),
             ));
             Some(false)
-        } else if any_fresh_valid && !blocking_degraded && !summary.uncertain {
+        } else if all_clean {
             let was_auto_disabled = prev_summary
                 .as_ref()
                 .is_some_and(|prev| prev.auto_disabled_by_fingerprint);
@@ -2582,16 +3783,28 @@ async fn persist_probe_outcome(
             if let Some(prev) = prev_summary.as_ref() {
                 stored.auto_disabled_by_fingerprint = prev.auto_disabled_by_fingerprint;
                 stored.auto_disabled_at = prev.auto_disabled_at;
-                stored.recovery_attempts = prev.recovery_attempts;
-                stored.next_recovery_at = if prev.auto_disabled_by_fingerprint {
-                    Some(compute_transient_recovery_retry_at(
-                        now,
-                        summary.error.as_deref(),
-                        representative_usage.as_ref(),
-                    ))
+                if prev.auto_disabled_by_fingerprint {
+                    // 若恢复探测结果持续为 uncertain（非临时网络故障），纳入指数退避避免 30 分钟无限循环烧额度。
+                    if summary.error.is_none() && (summary.uncertain || stored.uncertain) {
+                        let next_attempts = prev.recovery_attempts.saturating_add(1);
+                        stored.recovery_attempts = next_attempts;
+                        stored.next_recovery_at = Some(compute_next_recovery_at(
+                            now,
+                            next_attempts,
+                            representative_usage.as_ref(),
+                        ));
+                    } else {
+                        stored.recovery_attempts = prev.recovery_attempts;
+                        stored.next_recovery_at = Some(compute_transient_recovery_retry_at(
+                            now,
+                            summary.error.as_deref(),
+                            representative_usage.as_ref(),
+                        ));
+                    }
                 } else {
-                    prev.next_recovery_at
-                };
+                    stored.recovery_attempts = prev.recovery_attempts;
+                    stored.next_recovery_at = prev.next_recovery_at;
+                }
             }
             store
                 .accounts
@@ -2674,6 +3887,7 @@ pub(crate) async fn probe_account_fingerprints_internal(
     }
 
     let fallback_models = normalize_fingerprint_fallback_models(configured_fallback_models);
+    sync_runtime_fallback_models(&fallback_models);
     let target_models = if let Some(explicit_models) = models {
         let filtered: Vec<String> = explicit_models
             .into_iter()
@@ -2716,7 +3930,7 @@ pub(crate) async fn probe_account_fingerprints_internal(
 
     while let Some((account_key, summary)) = tasks.next().await {
         let (final_enabled, stored_summary) =
-            persist_probe_outcome(app, state, &account_key, &summary).await?;
+            persist_probe_outcome(app, state, &account_key, &summary, false).await?;
         let probe_succeeded = summary.error.is_none();
         let confirmed_degraded = probe_succeeded && summary.has_blocking_degradation();
         sentinel_tracker_complete_probe(
@@ -2724,6 +3938,7 @@ pub(crate) async fn probe_account_fingerprints_internal(
             stored_summary.checked_at,
             confirmed_degraded,
             probe_succeeded,
+            false,
         );
         let status = if summary.error.is_some() {
             "error"
@@ -2765,13 +3980,32 @@ enum SentinelVerdict {
     Ignored,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentinelTriggerReason {
+    ImmediateModelMismatch,
+    SuspiciousLowReasoning,
+    PeriodicAudit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SentinelTrigger {
+    account_key: String,
+    reason: SentinelTriggerReason,
+    trigger_model: String,
+}
+
 #[derive(Default)]
 struct SentinelTracker {
     streaks: HashMap<String, usize>,
     healthy_calls: HashMap<String, usize>,
     last_probed_at: HashMap<String, i64>,
+    last_audit_at: HashMap<String, i64>,
+    last_mismatch_probe_at: HashMap<String, i64>,
+    last_low_reasoning_clean_at: HashMap<String, i64>,
     quarantined_until: HashMap<String, i64>,
-    in_flight: HashSet<String>,
+    /// 仅可疑/失配触发的探测会降权候选账号，避免定期健康抽检打断顺序会话亲和与 Prompt Cache。
+    in_flight_suspect: HashSet<String>,
+    in_flight_audit: HashSet<String>,
     waiters: HashMap<String, Vec<oneshot::Sender<bool>>>,
 }
 
@@ -2805,12 +4039,14 @@ fn sentinel_tracker_complete_probe(
     checked_at: i64,
     confirmed_degraded: bool,
     clear_quarantine: bool,
+    was_low_reasoning_clean: bool,
 ) {
     let waiters = lock_sentinel_tracker().mark_probe_completed(
         account_key,
         checked_at,
         confirmed_degraded,
         clear_quarantine,
+        was_low_reasoning_clean,
     );
     for tx in waiters {
         let _ = tx.send(confirmed_degraded);
@@ -2834,9 +4070,16 @@ fn is_heavy_reasoning_target(model: &str, effort: Option<&str>) -> bool {
         .any(|needle| model_lower.contains(needle))
 }
 
-fn classify_sentinel_observation(obs: &ProxySentinelObservation) -> SentinelVerdict {
+fn classify_sentinel_observation_with_fallbacks(
+    obs: &ProxySentinelObservation,
+    fallback_models: &[String],
+) -> SentinelVerdict {
     if let Some(resp_model) = obs.response_model.as_deref() {
-        if proxy_service::is_upstream_response_model_degraded(&obs.model, resp_model) {
+        if proxy_service::is_upstream_response_model_degraded_with_fallbacks(
+            &obs.model,
+            resp_model,
+            fallback_models,
+        ) {
             return SentinelVerdict::ImmediateModelMismatch;
         }
     }
@@ -2849,26 +4092,54 @@ fn classify_sentinel_observation(obs: &ProxySentinelObservation) -> SentinelVerd
     if reasoning_tokens >= SENTINEL_HEALTHY_REASONING_THRESHOLD {
         return SentinelVerdict::Healthy;
     }
+    let input_tokens = obs.input_tokens.unwrap_or(0);
+    let output_tokens = obs.output_tokens.unwrap_or(0);
     if reasoning_tokens <= SENTINEL_LOW_REASONING_THRESHOLD
-        && obs.input_tokens.unwrap_or(0) >= SENTINEL_MIN_INPUT_TOKENS
-        && obs.output_tokens.unwrap_or(0) >= SENTINEL_MIN_OUTPUT_TOKENS
+        && input_tokens >= SENTINEL_MIN_INPUT_TOKENS
+        && output_tokens >= SENTINEL_MIN_OUTPUT_TOKENS
     {
+        // Agent 多轮工具调用常伴随极高 cached_input + 极短工具调用 JSON 输出：
+        // 若已知 cached_input_tokens，需满足“新增未缓存输入足够”或“输出足够长”，降低假阳性。
+        if let Some(cached) = obs.cached_input_tokens {
+            let uncached_input = input_tokens.saturating_sub(cached);
+            if uncached_input < SENTINEL_MIN_UNCACHED_INPUT_TOKENS
+                && output_tokens < SENTINEL_MIN_CACHED_CALL_OUTPUT_TOKENS
+            {
+                return SentinelVerdict::Ignored;
+            }
+        }
         return SentinelVerdict::SuspiciousLowReasoning;
     }
     SentinelVerdict::Ignored
 }
 
 impl SentinelTracker {
+    fn is_in_flight(&self, account_key: &str) -> bool {
+        self.in_flight_suspect.contains(account_key) || self.in_flight_audit.contains(account_key)
+    }
+
     fn is_busy_or_cooling_down(&self, account_key: &str, now: i64) -> bool {
-        self.in_flight.contains(account_key)
+        self.is_in_flight(account_key)
             || self
                 .last_probed_at
                 .get(account_key)
                 .is_some_and(|&ts| now.saturating_sub(ts) < SENTINEL_COOLDOWN_SECS)
     }
 
+    fn is_audit_cooling_down(&self, account_key: &str, now: i64) -> bool {
+        self.is_in_flight(account_key)
+            || self
+                .last_probed_at
+                .get(account_key)
+                .is_some_and(|&ts| now.saturating_sub(ts) < SENTINEL_COOLDOWN_SECS)
+            || self
+                .last_audit_at
+                .get(account_key)
+                .is_some_and(|&ts| now.saturating_sub(ts) < SENTINEL_AUDIT_COOLDOWN_SECS)
+    }
+
     fn is_temporarily_deprioritized(&self, account_key: &str, now: i64) -> bool {
-        self.in_flight.contains(account_key)
+        self.in_flight_suspect.contains(account_key)
             || self
                 .quarantined_until
                 .get(account_key)
@@ -2887,6 +4158,7 @@ impl SentinelTracker {
         self.quarantined_until.remove(account_key);
         self.streaks.insert(account_key.to_string(), 0);
         self.healthy_calls.insert(account_key.to_string(), 0);
+        self.last_low_reasoning_clean_at.remove(account_key);
     }
 
     fn push_waiter(&mut self, account_key: &str, waiter: Option<oneshot::Sender<bool>>) {
@@ -2898,49 +4170,83 @@ impl SentinelTracker {
         }
     }
 
-    fn trigger_probe(&mut self, account_key: &str, now: i64, quarantine: bool) -> String {
+    fn trigger_probe(
+        &mut self,
+        account_key: &str,
+        trigger_model: &str,
+        now: i64,
+        reason: SentinelTriggerReason,
+    ) -> SentinelTrigger {
         self.streaks.insert(account_key.to_string(), 0);
         self.healthy_calls.insert(account_key.to_string(), 0);
         self.last_probed_at.insert(account_key.to_string(), now);
-        self.in_flight.insert(account_key.to_string());
-        if quarantine {
-            let until = now.saturating_add(SENTINEL_PROBING_QUARANTINE_SECS);
-            self.quarantined_until
-                .entry(account_key.to_string())
-                .and_modify(|prev| *prev = (*prev).max(until))
-                .or_insert(until);
+        match reason {
+            SentinelTriggerReason::PeriodicAudit => {
+                self.last_audit_at.insert(account_key.to_string(), now);
+                self.in_flight_audit.insert(account_key.to_string());
+            }
+            SentinelTriggerReason::ImmediateModelMismatch => {
+                self.last_mismatch_probe_at
+                    .insert(account_key.to_string(), now);
+                self.in_flight_suspect.insert(account_key.to_string());
+                self.quarantine_on_mismatch(account_key, now);
+            }
+            SentinelTriggerReason::SuspiciousLowReasoning => {
+                self.in_flight_suspect.insert(account_key.to_string());
+                let until = now.saturating_add(SENTINEL_PROBING_QUARANTINE_SECS);
+                self.quarantined_until
+                    .entry(account_key.to_string())
+                    .and_modify(|prev| *prev = (*prev).max(until))
+                    .or_insert(until);
+            }
         }
-        account_key.to_string()
+        SentinelTrigger {
+            account_key: account_key.to_string(),
+            reason,
+            trigger_model: trigger_model.to_string(),
+        }
     }
 
-    fn record_dispatch(
+    fn record_dispatch_with_fallbacks(
         &mut self,
         obs: &ProxySentinelObservation,
+        fallback_models: &[String],
         waiter: Option<oneshot::Sender<bool>>,
         now: i64,
-    ) -> Option<String> {
-        match classify_sentinel_observation(obs) {
+    ) -> Option<SentinelTrigger> {
+        match classify_sentinel_observation_with_fallbacks(obs, fallback_models) {
             SentinelVerdict::ImmediateModelMismatch => {
                 self.quarantine_on_mismatch(&obs.account_key, now);
-                if self.in_flight.contains(&obs.account_key) {
+                if self.is_in_flight(&obs.account_key) {
                     self.push_waiter(&obs.account_key, waiter);
                     return None;
                 }
-                if self.is_busy_or_cooling_down(&obs.account_key, now) {
+                // 上游明牌返回降级模型属于硬证据：仅做 60s 防抖，不被历史正常探针的 15 分钟冷却挡住。
+                if self
+                    .last_mismatch_probe_at
+                    .get(&obs.account_key)
+                    .is_some_and(|&ts| now.saturating_sub(ts) < SENTINEL_MISMATCH_DEBOUNCE_SECS)
+                {
                     if let Some(tx) = waiter {
                         let _ = tx.send(true);
                     }
                     return None;
                 }
                 self.push_waiter(&obs.account_key, waiter);
-                Some(self.trigger_probe(&obs.account_key, now, true))
+                Some(self.trigger_probe(
+                    &obs.account_key,
+                    &obs.model,
+                    now,
+                    SentinelTriggerReason::ImmediateModelMismatch,
+                ))
             }
             SentinelVerdict::Healthy => {
                 self.streaks.insert(obs.account_key.clone(), 0);
+                self.last_low_reasoning_clean_at.remove(&obs.account_key);
                 if let Some(tx) = waiter {
                     let _ = tx.send(false);
                 }
-                if self.is_busy_or_cooling_down(&obs.account_key, now) {
+                if self.is_audit_cooling_down(&obs.account_key, now) {
                     return None;
                 }
                 let next_healthy = self
@@ -2954,7 +4260,12 @@ impl SentinelTracker {
                         .insert(obs.account_key.clone(), next_healthy);
                     return None;
                 }
-                Some(self.trigger_probe(&obs.account_key, now, false))
+                Some(self.trigger_probe(
+                    &obs.account_key,
+                    &obs.model,
+                    now,
+                    SentinelTriggerReason::PeriodicAudit,
+                ))
             }
             SentinelVerdict::Ignored => {
                 if let Some(tx) = waiter {
@@ -2963,7 +4274,7 @@ impl SentinelTracker {
                 None
             }
             SentinelVerdict::SuspiciousLowReasoning => {
-                if self.in_flight.contains(&obs.account_key) {
+                if self.is_in_flight(&obs.account_key) {
                     self.push_waiter(&obs.account_key, waiter);
                     return None;
                 }
@@ -2986,29 +4297,74 @@ impl SentinelTracker {
                     }
                     return None;
                 }
+                // 若 30 分钟内刚因重推理思考异常触发过 low 档探针且 low 档显示正常，
+                // 而重推理流量依然再次连续 3 次思考异常，则疑似“按推理档位分流降智”：
+                // 直接短隔离 5 分钟保护重推理流量，避免被 low 档探针反复洗白并空耗探针额度。
+                if self
+                    .last_low_reasoning_clean_at
+                    .get(&obs.account_key)
+                    .is_some_and(|&ts| now.saturating_sub(ts) < SENTINEL_EFFORT_MISMATCH_WINDOW_SECS)
+                {
+                    self.streaks.insert(obs.account_key.clone(), 0);
+                    self.quarantine_on_mismatch(&obs.account_key, now);
+                    log::warn!(
+                        "FINGERPRINT_SENTINEL action=effort_mismatch_quarantine account={} model={} effort={:?}",
+                        obs.account_key,
+                        obs.model,
+                        obs.reasoning_effort
+                    );
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(true);
+                    }
+                    return None;
+                }
                 self.push_waiter(&obs.account_key, waiter);
-                Some(self.trigger_probe(&obs.account_key, now, true))
+                Some(self.trigger_probe(
+                    &obs.account_key,
+                    &obs.model,
+                    now,
+                    SentinelTriggerReason::SuspiciousLowReasoning,
+                ))
             }
         }
     }
 
+    fn record_dispatch(
+        &mut self,
+        obs: &ProxySentinelObservation,
+        waiter: Option<oneshot::Sender<bool>>,
+        now: i64,
+    ) -> Option<SentinelTrigger> {
+        let fallback_models = current_runtime_fallback_models();
+        self.record_dispatch_with_fallbacks(obs, &fallback_models, waiter, now)
+    }
+
     #[cfg(test)]
     fn record_observation(&mut self, obs: &ProxySentinelObservation, now: i64) -> Option<String> {
-        self.record_dispatch(obs, None, now)
+        self.record_dispatch_with_fallbacks(obs, &[], None, now)
+            .map(|trigger| trigger.account_key)
     }
 
     fn mark_probe_completed(
         &mut self,
         account_key: &str,
         checked_at: i64,
-        _confirmed_degraded: bool,
+        confirmed_degraded: bool,
         clear_quarantine: bool,
+        was_low_reasoning_clean: bool,
     ) -> Vec<oneshot::Sender<bool>> {
         self.streaks.insert(account_key.to_string(), 0);
         self.healthy_calls.insert(account_key.to_string(), 0);
-        self.in_flight.remove(account_key);
+        self.in_flight_suspect.remove(account_key);
+        self.in_flight_audit.remove(account_key);
         if clear_quarantine {
             self.quarantined_until.remove(account_key);
+        }
+        if was_low_reasoning_clean && !confirmed_degraded {
+            self.last_low_reasoning_clean_at
+                .insert(account_key.to_string(), checked_at);
+        } else if confirmed_degraded {
+            self.last_low_reasoning_clean_at.remove(account_key);
         }
         self.last_probed_at
             .entry(account_key.to_string())
@@ -3025,14 +4381,15 @@ pub(crate) fn spawn_proxy_sentinel(
     tauri::async_runtime::spawn(async move {
         while let Some(dispatch) = rx.recv().await {
             let obs = dispatch.observation;
-            let trigger_key = {
+            let trigger = {
                 let mut tracker = lock_sentinel_tracker();
                 tracker.record_dispatch(&obs, dispatch.verification_tx, now_unix_seconds())
             };
-            if let Some(account_key) = trigger_key {
+            if let Some(trigger) = trigger {
                 log::warn!(
-                    "FINGERPRINT_SENTINEL action=trigger account={} model={} response_model={:?} effort={:?} reasoning_tokens={:?}",
-                    account_key,
+                    "FINGERPRINT_SENTINEL action=trigger reason={:?} account={} model={} response_model={:?} effort={:?} reasoning_tokens={:?}",
+                    trigger.reason,
+                    trigger.account_key,
                     obs.model,
                     obs.response_model,
                     obs.reasoning_effort,
@@ -3040,29 +4397,57 @@ pub(crate) fn spawn_proxy_sentinel(
                 );
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    run_sentinel_probe_for_account(app_clone, account_key).await;
+                    run_sentinel_probe_for_account(app_clone, trigger).await;
                 });
             }
         }
     });
 }
 
-async fn run_sentinel_probe_for_account(app: AppHandle, account_key: String) {
-    let outcome = run_sentinel_probe_inner(&app, &account_key).await;
-    let (confirmed_degraded, clear_quarantine) = match &outcome {
-        Ok((degraded, clean)) => (*degraded, *clean),
-        Err(_) => (false, false),
+struct SentinelProbeOutcome {
+    confirmed_degraded: bool,
+    clear_quarantine: bool,
+    was_low_reasoning_clean: bool,
+}
+
+fn resolve_sentinel_target_models(
+    trigger_model: &str,
+    configured_models: &[String],
+) -> (Vec<String>, bool) {
+    let normalized = proxy_service::normalize_model_for_fingerprint(trigger_model);
+    if !normalized.is_empty()
+        && normalized != "unknown"
+        && !normalized.starts_with("gpt-image-")
+    {
+        // 哨兵触发时优先定向单测实际触发异常/抽检的模型：
+        // 1) 避免同步复检串行跑完多个模型而撞上 45 秒超时；
+        // 2) 防止触发异常的模型不在 configured_models 首位时漏检或慢检。
+        return (vec![normalized], true);
+    }
+    (configured_models.to_vec(), false)
+}
+
+async fn run_sentinel_probe_for_account(app: AppHandle, trigger: SentinelTrigger) {
+    let outcome = run_sentinel_probe_inner(&app, &trigger).await;
+    let (confirmed_degraded, clear_quarantine, was_low_reasoning_clean) = match &outcome {
+        Ok(res) => (
+            res.confirmed_degraded,
+            res.clear_quarantine,
+            res.was_low_reasoning_clean,
+        ),
+        Err(_) => (false, false, false),
     };
     sentinel_tracker_complete_probe(
-        &account_key,
+        &trigger.account_key,
         now_unix_seconds(),
         confirmed_degraded,
         clear_quarantine,
+        was_low_reasoning_clean,
     );
     if let Err(err) = outcome {
         log::warn!(
             "FINGERPRINT_SENTINEL action=probe_failed account={} err={}",
-            account_key,
+            trigger.account_key,
             err
         );
     }
@@ -3070,34 +4455,55 @@ async fn run_sentinel_probe_for_account(app: AppHandle, account_key: String) {
 
 async fn run_sentinel_probe_inner(
     app: &AppHandle,
-    account_key: &str,
-) -> Result<(bool, bool), String> {
+    trigger: &SentinelTrigger,
+) -> Result<SentinelProbeOutcome, String> {
     detector()?;
+    let account_key = trigger.account_key.as_str();
     let state = app.state::<AppState>();
-    let (target, target_models, fallback_models) = {
+    let (target, configured_models, fallback_models) = {
         let _guard = state.store_lock.lock().await;
         let store = load_store(app)?;
         let now = now_unix_seconds();
+        let cooldown_secs = match trigger.reason {
+            // 明牌模型失配仅防抖 60 秒，不被历史“正常”探针的 15 分钟冷却拦截。
+            SentinelTriggerReason::ImmediateModelMismatch => SENTINEL_MISMATCH_DEBOUNCE_SECS,
+            SentinelTriggerReason::SuspiciousLowReasoning => SENTINEL_COOLDOWN_SECS,
+            SentinelTriggerReason::PeriodicAudit => SENTINEL_AUDIT_COOLDOWN_SECS,
+        };
         if let Some(prev) = store.settings.account_fingerprints.get(account_key) {
-            if now.saturating_sub(prev.checked_at) < SENTINEL_COOLDOWN_SECS {
+            if now.saturating_sub(prev.checked_at) < cooldown_secs {
                 let blocking = prev.has_blocking_degradation();
-                return Ok((blocking, !blocking));
+                // 冷却跳过未做真实复检，绝不可主动清空刚刚建立的隔离期！
+                return Ok(SentinelProbeOutcome {
+                    confirmed_degraded: blocking
+                        || matches!(trigger.reason, SentinelTriggerReason::ImmediateModelMismatch),
+                    clear_quarantine: false,
+                    was_low_reasoning_clean: false,
+                });
             }
         }
-        let target_models =
+        let configured_models =
             normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models);
         let fallback_models =
             normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models);
+        sync_runtime_fallback_models(&fallback_models);
         let account = store.accounts.into_iter().find(|acc| {
             acc.account_key() == account_key
                 && matches!(acc.source_kind, AccountSourceKind::Chatgpt)
                 && acc.api_proxy_enabled
         });
-        (account, target_models, fallback_models)
+        (account, configured_models, fallback_models)
     };
     let Some(account) = target else {
-        return Ok((false, true));
+        return Ok(SentinelProbeOutcome {
+            confirmed_degraded: false,
+            clear_quarantine: true,
+            was_low_reasoning_clean: false,
+        });
     };
+
+    let (target_models, is_targeted_single_model) =
+        resolve_sentinel_target_models(&trigger.trigger_model, &configured_models);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(PROBE_ATTEMPT_TIMEOUT_SECS))
@@ -3114,12 +4520,22 @@ async fn run_sentinel_probe_inner(
         Some("sentinel"),
     )
     .await;
-    let (final_enabled, stored_summary) =
-        persist_probe_outcome(app, state.inner(), account_key, &summary).await?;
+    let (final_enabled, stored_summary) = persist_probe_outcome(
+        app,
+        state.inner(),
+        account_key,
+        &summary,
+        is_targeted_single_model,
+    )
+    .await?;
     let _ = tray::refresh_usage_surfaces_snapshot(app);
 
     let probe_clean = summary.error.is_none();
     let confirmed_degraded = probe_clean && summary.has_blocking_degradation();
+    let clear_quarantine = probe_clean && !confirmed_degraded && !summary.uncertain;
+    let was_low_reasoning_clean = clear_quarantine
+        && matches!(trigger.reason, SentinelTriggerReason::SuspiciousLowReasoning);
+
     let status = if summary.error.is_some() && !summary.degraded {
         "error"
     } else {
@@ -3139,7 +4555,11 @@ async fn run_sentinel_probe_inner(
             trigger: Some("sentinel".to_string()),
         },
     );
-    Ok((confirmed_degraded, probe_clean))
+    Ok(SentinelProbeOutcome {
+        confirmed_degraded,
+        clear_quarantine,
+        was_low_reasoning_clean,
+    })
 }
 
 static RECOVERY_CYCLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -3183,6 +4603,7 @@ async fn run_due_recovery_probes_internal(
             normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models.clone());
         let fallback_models =
             normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models.clone());
+        sync_runtime_fallback_models(&fallback_models);
         let tracked_keys: Vec<String> = store
             .settings
             .account_fingerprints
@@ -3263,8 +4684,8 @@ async fn run_due_recovery_probes_internal(
     for candidate in due_targets {
         let key = candidate.account_key();
         let mut tracker = lock_sentinel_tracker();
-        if !tracker.in_flight.contains(&key) {
-            tracker.in_flight.insert(key);
+        if !tracker.is_in_flight(&key) {
+            tracker.in_flight_suspect.insert(key);
             chosen = Some(candidate);
             break;
         }
@@ -3280,7 +4701,7 @@ async fn run_due_recovery_probes_internal(
     {
         Ok(client) => client,
         Err(err) => {
-            sentinel_tracker_complete_probe(&account_key, now_unix_seconds(), false, false);
+            sentinel_tracker_complete_probe(&account_key, now_unix_seconds(), false, false, false);
             return Err(format!("创建指纹恢复探测 HTTP 客户端失败: {err}"));
         }
     };
@@ -3303,14 +4724,15 @@ async fn run_due_recovery_probes_internal(
             Some("recovery"),
         )
         .await;
-        let persist_res = persist_probe_outcome(app, state, &account_key, &summary).await;
+        let persist_res = persist_probe_outcome(app, state, &account_key, &summary, false).await;
         let probe_clean = summary.error.is_none();
         let confirmed_degraded = probe_clean && summary.has_blocking_degradation();
         sentinel_tracker_complete_probe(
             &account_key,
             summary.checked_at,
             confirmed_degraded,
-            probe_clean,
+            probe_clean && !summary.uncertain,
+            false,
         );
         let (final_enabled, stored_summary) = persist_res?;
         let _ = tray::refresh_usage_surfaces_snapshot(app);
@@ -3515,6 +4937,10 @@ mod tests {
             score: Some(4.5),
             runner_up_model: Some("gpt-6-luna".to_string()),
             runner_up_score: Some(2.2),
+            margin: Some(2.3),
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
             valid_samples: 3,
             total_samples: 3,
             ttft_ms: Some(12350),
@@ -3615,6 +5041,10 @@ mod tests {
             score: Some(3.8),
             runner_up_model: None,
             runner_up_score: None,
+            margin: None,
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
             valid_samples: 3,
             total_samples: 3,
             ttft_ms: Some(2100),
@@ -3645,6 +5075,10 @@ mod tests {
             score: Some(4.4),
             runner_up_model: Some("gpt-6-luna".to_string()),
             runner_up_score: Some(1.9),
+            margin: Some(2.5),
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
             valid_samples: 2,
             total_samples: 2,
             ttft_ms: Some(1800),
@@ -3752,6 +5186,10 @@ mod tests {
             score: Some(3.75),
             runner_up_model: Some("gpt-6.3-astra".to_string()),
             runner_up_score: Some(3.05),
+            margin: Some(0.70),
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
             valid_samples: 3,
             total_samples: 3,
             ttft_ms: Some(1200),
@@ -3770,6 +5208,10 @@ mod tests {
             score: Some(3.6),
             runner_up_model: None,
             runner_up_score: None,
+            margin: None,
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
             valid_samples: 3,
             total_samples: 3,
             ttft_ms: Some(1100),
@@ -3794,6 +5236,10 @@ mod tests {
             score: Some(4.5),
             runner_up_model: None,
             runner_up_score: None,
+            margin: None,
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
             valid_samples: 3,
             total_samples: 3,
             ttft_ms: Some(900),
@@ -3818,6 +5264,10 @@ mod tests {
             score: Some(3.1),
             runner_up_model: Some("gpt-6.2-sol".to_string()),
             runner_up_score: Some(3.05),
+            margin: Some(0.05),
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
             valid_samples: 5,
             total_samples: 5,
             ttft_ms: Some(1500),
@@ -3839,6 +5289,7 @@ mod tests {
                 response_model: None,
                 reasoning_effort: effort.map(str::to_string),
                 input_tokens: Some(1600),
+                cached_input_tokens: None,
                 output_tokens: Some(180),
                 reasoning_tokens,
             }
@@ -3887,7 +5338,7 @@ mod tests {
             tracker.record_observation(&make_obs("gpt-6.2-sol", Some("xhigh"), Some(0)), 210),
             None
         );
-        tracker.mark_probe_completed("user@example.com|acc1", 215, false, true);
+        tracker.mark_probe_completed("user@example.com|acc1", 215, false, true, false);
         assert_eq!(
             tracker.record_observation(&make_obs("gpt-6.2-sol", Some("xhigh"), Some(0)), 300),
             None
@@ -3939,6 +5390,7 @@ mod tests {
             response_model: response_model.map(str::to_string),
             reasoning_effort: effort.map(str::to_string),
             input_tokens: Some(1600),
+            cached_input_tokens: None,
             output_tokens: Some(180),
             reasoning_tokens,
         };
@@ -4016,10 +5468,12 @@ mod tests {
         assert_eq!(
             tracker.record_observation(
                 &make_obs("acc-audit", "gpt-6.2-sol", Some("gpt-6.2-sol"), Some("max"), Some(240)),
-                310
+                340
             ),
             Some("acc-audit".to_string())
         );
+        // Periodic audit MUST NOT deprioritize a healthy account while in flight.
+        assert!(!tracker.is_temporarily_deprioritized("acc-audit", 345));
     }
 
     #[test]
@@ -4031,6 +5485,7 @@ mod tests {
             response_model: Some("gpt-6.2-sol".to_string()),
             reasoning_effort: Some("xhigh".to_string()),
             input_tokens: Some(1500),
+            cached_input_tokens: None,
             output_tokens: Some(150),
             reasoning_tokens: Some(reasoning_tokens),
         };
@@ -4046,7 +5501,9 @@ mod tests {
 
         let (tx3, mut rx3) = oneshot::channel();
         assert_eq!(
-            tracker.record_dispatch(&make_obs(0), Some(tx3), 102),
+            tracker
+                .record_dispatch(&make_obs(0), Some(tx3), 102)
+                .map(|t| t.account_key),
             Some("suspect@example.com|acc".to_string())
         );
         // Triggering call waits for probe completion; concurrent calls see temporary deprioritization.
@@ -4056,7 +5513,8 @@ mod tests {
         ));
         assert!(tracker.is_temporarily_deprioritized("suspect@example.com|acc", 105));
 
-        let waiters = tracker.mark_probe_completed("suspect@example.com|acc", 110, true, true);
+        let waiters =
+            tracker.mark_probe_completed("suspect@example.com|acc", 110, true, true, false);
         for w in waiters {
             let _ = w.send(true);
         }
@@ -4179,5 +5637,448 @@ mod tests {
             recovery_probe_due(&account, &summary, 99_999),
             RecoveryEligibility::Skip
         );
+    }
+
+    #[test]
+    fn fingerprint_bank_cache_packaging_validation_and_zstd_limits_work() {
+        // Safe chunk filenames reject path traversal / absolute / empty names.
+        assert!(is_safe_chunk_filename("shared_detector.bin.zst.000"));
+        assert!(is_safe_chunk_filename("shared_detector.bin.zst"));
+        assert!(!is_safe_chunk_filename(""));
+        assert!(!is_safe_chunk_filename("../secret.bin"));
+        assert!(!is_safe_chunk_filename("sub/chunk.bin"));
+        assert!(!is_safe_chunk_filename("chunk?x=1"));
+
+        // Timestamp comparison handles RFC3339 ordering reliably.
+        assert_eq!(
+            compare_built_at("2026-12-15T00:00:00Z", "2026-12-14T11:57:33.071Z"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_built_at("2026-12-14T11:57:33.071Z", "2026-12-14T11:57:33.071Z"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            compare_built_at("2026-12-13T11:57:33.071Z", "2026-12-14T11:57:33.071Z"),
+            std::cmp::Ordering::Less
+        );
+
+        // Cache pack/unpack round-trips cleanly and rejects truncated/empty payloads.
+        let packed = pack_bank_cache(b"{\"built_at\":\"2026-12-14\"}", b"DETECTOR").expect("pack");
+        let (bundle, det) = unpack_bank_cache(&packed).expect("unpack");
+        assert_eq!(bundle, b"{\"built_at\":\"2026-12-14\"}");
+        assert_eq!(det, b"DETECTOR");
+        assert!(unpack_bank_cache(&packed[..3]).is_none());
+        assert!(unpack_bank_cache(&pack_bank_cache(b"abc", b"").unwrap()).is_none());
+
+        // Bounded zstd decompression works and enforces max_bytes ceiling.
+        let raw_payload = vec![b'A'; 4096];
+        let compressed = zstd::stream::encode_all(Cursor::new(&raw_payload), 1).expect("compress");
+        assert_eq!(
+            decompress_zstd_bounded(&compressed, 8192).expect("decompress ok"),
+            raw_payload
+        );
+        assert!(decompress_zstd_bounded(&compressed, 1024).is_err());
+
+        // Atomic cache write + load_cached_bank_if_newer ignores corrupt or same-age bundled cache.
+        let temp_dir = std::env::temp_dir().join(format!("ct-fp-bank-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let cache_path = fingerprint_bank_cache_path(&temp_dir);
+
+        // Corrupt cache does not error out startup.
+        fs::write(&cache_path, b"corrupt").expect("write corrupt");
+        assert_eq!(load_cached_bank_if_newer(&temp_dir).expect("ignore corrupt"), false);
+
+        // Same-timestamp bundled cache is valid but NOT adopted as newer.
+        write_bank_cache_atomically(&cache_path, BANK_META_JSON.as_bytes(), DETECTOR_BYTES)
+            .expect("atomic write");
+        assert_eq!(
+            load_cached_bank_if_newer(&temp_dir).expect("same timestamp not newer"),
+            false
+        );
+
+        let status = get_fingerprint_bank_status_internal().expect("bank status");
+        assert!(status.model_count >= 50);
+        assert!(status.gpt_model_count >= 10);
+        assert_eq!(status.detector_sha256, sha256_hex(DETECTOR_BYTES));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn analyze_outputs_handles_failed_extra_samples_and_calibrates_on_three_valid() {
+        let valid_two: Vec<OutputSample> = ACCT2_R1_SAMPLES[..2]
+            .iter()
+            .map(|(text, expected_count)| OutputSample {
+                text: (*text).to_string(),
+                expected_count: *expected_count,
+            })
+            .collect();
+        let valid_three: Vec<OutputSample> = ACCT2_R1_SAMPLES
+            .iter()
+            .map(|(text, expected_count)| OutputSample {
+                text: (*text).to_string(),
+                expected_count: *expected_count,
+            })
+            .collect();
+        let empty = OutputSample {
+            text: String::new(),
+            expected_count: 300,
+        };
+
+        // 4 total samples with 2 valid + 2 empty must still return partial (not unscorable).
+        let four_with_two_valid = vec![
+            valid_two[0].clone(),
+            valid_two[1].clone(),
+            empty.clone(),
+            empty.clone(),
+        ];
+        let partial = analyze_outputs(&four_with_two_valid, true).expect("analyze 2/4");
+        assert_eq!(partial.decision, "partial");
+        assert_eq!(partial.used_outputs, 2);
+        assert!(!partial.results.is_empty());
+        assert!(partial.results[0].probability.is_none());
+
+        // 4 total samples with 3 valid + 1 empty must return scored WITH calibrated probability.
+        let four_with_three_valid = vec![
+            valid_three[0].clone(),
+            valid_three[1].clone(),
+            valid_three[2].clone(),
+            empty,
+        ];
+        let scored = analyze_outputs(&four_with_three_valid, true).expect("analyze 3/4");
+        assert_eq!(scored.decision, "scored");
+        assert_eq!(scored.used_outputs, 3);
+        assert!(scored.results[0].probability.is_some());
+    }
+
+    #[test]
+    fn unbanked_target_and_mixed_routing_and_normal_uncertainty_are_detected() {
+        // Unbanked custom target model: same-generation neighbor returns None (uncertain/reference),
+        // while explicit lower-tier model still flags Some(true).
+        assert_eq!(
+            evaluate_model_degradation("gpt-6.4-astra", "gpt-6.3-astra", "gpt-6.3-astra", false),
+            None
+        );
+        assert_eq!(
+            evaluate_model_degradation("gpt-6.4-astra", "gpt-5.6-luna", "gpt-5.6-luna", false),
+            Some(true)
+        );
+        assert_eq!(
+            evaluate_model_degradation("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-astra", true),
+            Some(true)
+        );
+
+        // Mixed A/B routing: 2 normal (ACCT2 = 6.1-sol) + 1 degraded (ACCT8 = 5.6-luna).
+        let mixed_samples = vec![
+            OutputSample {
+                text: ACCT2_R1_SAMPLES[0].0.to_string(),
+                expected_count: ACCT2_R1_SAMPLES[0].1,
+            },
+            OutputSample {
+                text: ACCT2_R1_SAMPLES[1].0.to_string(),
+                expected_count: ACCT2_R1_SAMPLES[1].1,
+            },
+            OutputSample {
+                text: ACCT8_R1_SAMPLES[0].0.to_string(),
+                expected_count: ACCT8_R1_SAMPLES[0].1,
+            },
+        ];
+        assert!(detect_mixed_sample_routing("gpt-6.1-sol", &mixed_samples, true));
+
+        // Mixed 2-sample pair must NOT pass 2-sample fast path.
+        let mixed_pair = vec![mixed_samples[0].clone(), mixed_samples[2].clone()];
+        assert!(!should_early_accept_two_samples_for_target("gpt-6.1-sol", &mixed_pair));
+
+        // Pure normal samples are NOT mixed routing.
+        let pure_normal: Vec<OutputSample> = ACCT2_R1_SAMPLES
+            .iter()
+            .map(|(text, expected_count)| OutputSample {
+                text: (*text).to_string(),
+                expected_count: *expected_count,
+            })
+            .collect();
+        assert!(!detect_mixed_sample_routing("gpt-6.1-sol", &pure_normal, true));
+
+        // Normal verdict with narrow margin against a degraded runner-up is marked uncertain.
+        let shaky_normal = ModelScore {
+            model: "gpt-6.3-astra".to_string(),
+            display_name: "gpt-6.3-astra".to_string(),
+            score: 3.10,
+            probability: Some(0.55),
+        };
+        let close_degraded_ru = ModelScore {
+            model: "gpt-6.2-astra".to_string(),
+            display_name: "gpt-6.2-astra".to_string(),
+            score: 2.95,
+            probability: Some(0.40),
+        };
+        assert!(is_normal_verdict_uncertain(
+            "gpt-6.3-astra",
+            &shaky_normal,
+            Some(&close_degraded_ru),
+            false
+        ));
+    }
+
+    #[test]
+    fn partial_error_merge_and_targeted_sentinel_merge_and_fallback_reconciliation_work() {
+        let degraded_astra = ModelFingerprintProbe {
+            target_model: "gpt-6.3-astra".to_string(),
+            effort: PROBE_REASONING_EFFORT.to_string(),
+            degraded: true,
+            uncertain: false,
+            fallback_matched: false,
+            skipped: false,
+            detected_model: "gpt-6.2-astra".to_string(),
+            detected_model_id: "gpt-6.2-astra".to_string(),
+            confidence: Some(0.96),
+            score: Some(3.9),
+            runner_up_model: Some("gpt-6.3-astra".to_string()),
+            runner_up_score: Some(2.9),
+            margin: Some(1.0),
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
+            valid_samples: 3,
+            total_samples: 3,
+            ttft_ms: Some(1200),
+            error: None,
+        };
+        let clean_sol = ModelFingerprintProbe {
+            target_model: "gpt-6.2-sol".to_string(),
+            effort: PROBE_REASONING_EFFORT.to_string(),
+            degraded: false,
+            uncertain: false,
+            fallback_matched: false,
+            skipped: false,
+            detected_model: "gpt-6.2-sol".to_string(),
+            detected_model_id: "gpt-6.2-sol".to_string(),
+            confidence: Some(0.99),
+            score: Some(4.0),
+            runner_up_model: None,
+            runner_up_score: None,
+            margin: None,
+            upstream_response_model: None,
+            hard_mismatch: false,
+            mixed_routing: false,
+            valid_samples: 3,
+            total_samples: 3,
+            ttft_ms: Some(1100),
+            error: None,
+        };
+
+        let prev = compose_account_summary(vec![degraded_astra.clone(), clean_sol.clone()]);
+        assert!(prev.has_blocking_degradation());
+
+        // Partial failure: model 1 errors, model 2 is clean -> merged summary MUST keep degraded=true
+        // and MUST NOT allow auto re-enable!
+        let next_partial_err = compose_account_summary(vec![
+            error_model_probe("gpt-6.3-astra", 0, 3, None, "timeout".to_string()),
+            clean_sol.clone(),
+        ]);
+        let merged = merge_fingerprint_summary(Some(&prev), &next_partial_err);
+        assert!(merged.degraded);
+        assert!(merged.has_blocking_degradation());
+        assert!(!can_reenable_from_probe(&next_partial_err, &merged));
+
+        // Targeted sentinel probe on only gpt-6.2-sol preserves untouched gpt-6.3-astra verdict.
+        let single_sol = compose_account_summary(vec![clean_sol.clone()]);
+        let merged_targeted = merge_fingerprint_summary_with_mode(Some(&prev), &single_sol, true);
+        assert_eq!(merged_targeted.probes.len(), 2);
+        assert!(merged_targeted.degraded);
+        assert!(merged_targeted.has_blocking_degradation());
+        assert!(!can_reenable_from_probe(&single_sol, &merged_targeted));
+
+        // Fallback reconciliation: adding gpt-6.2-astra to fallback allowlist immediately re-enables
+        // auto-disabled account; removing it re-disables the account.
+        let account = StoredAccount {
+            id: "acc-fb-1".to_string(),
+            label: "fb@example.com".to_string(),
+            source_kind: AccountSourceKind::Chatgpt,
+            principal_id: Some("fb@example.com".to_string()),
+            email: Some("fb@example.com".to_string()),
+            account_id: "acc-fb-1".to_string(),
+            plan_type: Some("plus".to_string()),
+            auth_json: json!({}),
+            api_base_url: None,
+            api_key: None,
+            model_name: None,
+            balance_text: None,
+            profile_auth_path: None,
+            profile_config_path: None,
+            profile_auth_ready: true,
+            profile_config_ready: true,
+            profile_integrity_error: None,
+            profile_last_validated_at: None,
+            profile_last_validation_error: None,
+            added_at: 100,
+            updated_at: 100,
+            usage: None,
+            usage_error: None,
+            auth_refresh_blocked: false,
+            auth_refresh_error: None,
+            api_proxy_enabled: false,
+        };
+        let key = account.account_key();
+        let mut stored_degraded = prev;
+        stored_degraded.auto_disabled_by_fingerprint = true;
+        stored_degraded.auto_disabled_at = Some(1000);
+        stored_degraded.next_recovery_at = Some(4600);
+
+        let mut store = AccountsStore::default();
+        store.accounts.push(account);
+        store
+            .settings
+            .account_fingerprints
+            .insert(key.clone(), stored_degraded);
+        store.settings.fingerprint_fallback_models = vec!["gpt-6.2-astra".to_string()];
+
+        let changed = reconcile_fingerprints_with_fallback_models(&mut store);
+        assert_eq!(changed, vec![key.clone()]);
+        assert!(store.accounts[0].api_proxy_enabled);
+        let after_add = store.settings.account_fingerprints.get(&key).unwrap();
+        assert!(after_add.degraded);
+        assert!(after_add.fallback_matched);
+        assert!(!after_add.auto_disabled_by_fingerprint);
+        assert!(after_add.next_recovery_at.is_none());
+
+        // Removing fallback model re-disables the previously fallback-only account.
+        store.settings.fingerprint_fallback_models.clear();
+        let changed_removed = reconcile_fingerprints_with_fallback_models(&mut store);
+        assert_eq!(changed_removed, vec![key.clone()]);
+        assert!(!store.accounts[0].api_proxy_enabled);
+        let after_remove = store.settings.account_fingerprints.get(&key).unwrap();
+        assert!(after_remove.degraded);
+        assert!(!after_remove.fallback_matched);
+        assert!(after_remove.auto_disabled_by_fingerprint);
+        assert!(after_remove.next_recovery_at.is_some());
+    }
+
+    #[test]
+    fn sentinel_cached_tokens_fallback_mismatch_debounce_and_effort_quarantine_work() {
+        let mut tracker = SentinelTracker::default();
+
+        // High cached_input + short output tool-call is suppressed (Ignored) to prevent false positives.
+        let cached_tool_call = ProxySentinelObservation {
+            account_key: "cached@example.com|acc".to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.3-astra".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            input_tokens: Some(12_000),
+            cached_input_tokens: Some(11_850),
+            output_tokens: Some(72),
+            reasoning_tokens: Some(0),
+        };
+        assert_eq!(
+            classify_sentinel_observation_with_fallbacks(&cached_tool_call, &[]),
+            SentinelVerdict::Ignored
+        );
+
+        // Same cached_input but long output (>= 120 tokens) with 0 reasoning IS still suspicious.
+        let cached_long_output = ProxySentinelObservation {
+            output_tokens: Some(260),
+            ..cached_tool_call
+        };
+        assert_eq!(
+            classify_sentinel_observation_with_fallbacks(&cached_long_output, &[]),
+            SentinelVerdict::SuspiciousLowReasoning
+        );
+
+        // Response model in fallback allowlist must NOT trigger ImmediateModelMismatch.
+        let fallback_mismatch = ProxySentinelObservation {
+            account_key: "fb@example.com|acc".to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.2-astra".to_string()),
+            reasoning_effort: Some("low".to_string()),
+            input_tokens: Some(500),
+            cached_input_tokens: None,
+            output_tokens: Some(50),
+            reasoning_tokens: Some(0),
+        };
+        assert_eq!(
+            classify_sentinel_observation_with_fallbacks(
+                &fallback_mismatch,
+                &["gpt-6.2-astra".to_string()]
+            ),
+            SentinelVerdict::Ignored
+        );
+        assert_eq!(
+            classify_sentinel_observation_with_fallbacks(&fallback_mismatch, &[]),
+            SentinelVerdict::ImmediateModelMismatch
+        );
+
+        // ImmediateModelMismatch bypasses 15m healthy probe cooldown and uses 60s debounce.
+        let key = "deb@example.com|acc";
+        tracker.mark_probe_completed(key, 1000, false, true, false);
+        let mismatch_obs = ProxySentinelObservation {
+            account_key: key.to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-4o".to_string()),
+            reasoning_effort: Some("low".to_string()),
+            input_tokens: Some(500),
+            cached_input_tokens: None,
+            output_tokens: Some(50),
+            reasoning_tokens: Some(0),
+        };
+        // Only 10s after healthy probe -> ImmediateModelMismatch STILL triggers!
+        let trig = tracker.record_dispatch_with_fallbacks(&mismatch_obs, &[], None, 1010);
+        assert_eq!(
+            trig.as_ref().map(|t| t.reason),
+            Some(SentinelTriggerReason::ImmediateModelMismatch)
+        );
+        tracker.mark_probe_completed(key, 1015, false, true, false);
+        // Within 60s debounce -> does not re-probe yet, still quarantines.
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&mismatch_obs, &[], None, 1040)
+            .is_none());
+        assert!(tracker.is_temporarily_deprioritized(key, 1045));
+        // After 60s debounce -> triggers again.
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&mismatch_obs, &[], None, 1080)
+            .is_some());
+
+        // Effort-tier mismatch protection: if low-effort probe returned clean after a SuspiciousLowReasoning
+        // streak, a second streak within 30m quarantines directly without spawning an endless probe loop.
+        let effort_key = "effort@example.com|acc";
+        let low_reason_obs = ProxySentinelObservation {
+            account_key: effort_key.to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.3-astra".to_string()),
+            reasoning_effort: Some("xhigh".to_string()),
+            input_tokens: Some(2000),
+            cached_input_tokens: Some(0),
+            output_tokens: Some(250),
+            reasoning_tokens: Some(0),
+        };
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&low_reason_obs, &[], None, 2000)
+            .is_none());
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&low_reason_obs, &[], None, 2001)
+            .is_none());
+        assert_eq!(
+            tracker
+                .record_dispatch_with_fallbacks(&low_reason_obs, &[], None, 2002)
+                .map(|t| t.reason),
+            Some(SentinelTriggerReason::SuspiciousLowReasoning)
+        );
+        // Low-effort probe completes clean (`was_low_reasoning_clean = true`).
+        tracker.mark_probe_completed(effort_key, 2010, false, true, true);
+        // After 15m probe cooldown (still inside 30m effort mismatch window), 3 more low-reasoning calls
+        // quarantine directly without launching another probe.
+        let t2 = 2010 + SENTINEL_COOLDOWN_SECS + 5;
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&low_reason_obs, &[], None, t2)
+            .is_none());
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&low_reason_obs, &[], None, t2 + 1)
+            .is_none());
+        let (tx, mut rx) = oneshot::channel();
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&low_reason_obs, &[], Some(tx), t2 + 2)
+            .is_none());
+        assert_eq!(rx.try_recv().unwrap(), true);
+        assert!(tracker.is_temporarily_deprioritized(effort_key, t2 + 10));
     }
 }

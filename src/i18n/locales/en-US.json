@@ -541,7 +541,11 @@
     },
     "fingerprint": {
       "modelsLabel": "Probe models",
-      "fallbackModelsLabel": "Fallback models (keep enabled)"
+      "fallbackModelsLabel": "Fallback models (keep enabled)",
+      "bankLabel": "Fingerprint bank",
+      "bankDescription": "Auto-updates in the background while the app is open, no restart required.",
+      "bankRefreshAction": "Check now",
+      "bankRefreshing": "Updating..."
     },
     "launchCodexAfterSwitch": {
       "label": "Launch Codex after switch",

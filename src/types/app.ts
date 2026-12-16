@@ -543,6 +543,10 @@ export type ModelFingerprintProbe = {
   score: number | null;
   runnerUpModel: string | null;
   runnerUpScore: number | null;
+  margin?: number | null;
+  upstreamResponseModel?: string | null;
+  hardMismatch?: boolean;
+  mixedRouting?: boolean;
   validSamples: number;
   totalSamples: number;
   ttftMs: number | null;
@@ -578,6 +582,18 @@ export type FingerprintProbeModelOption = {
   id: string;
   displayName: string;
   inDetectorBank: boolean;
+};
+
+export type FingerprintBankStatus = {
+  builtAt: string;
+  modelCount: number;
+  gptModelCount: number;
+  source: string;
+  detectorSha256: string;
+  lastCheckedAt: number | null;
+  lastUpdatedAt: number | null;
+  lastError: string | null;
+  updated: boolean;
 };
 
 export type ProbeAccountFingerprintsResult = {

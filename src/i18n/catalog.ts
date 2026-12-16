@@ -564,6 +564,10 @@ export type MessageCatalog = {
     fingerprint: {
       modelsLabel: string;
       fallbackModelsLabel: string;
+      bankLabel: string;
+      bankDescription: string;
+      bankRefreshAction: string;
+      bankRefreshing: string;
     };
     launchCodexAfterSwitch: {
       label: string;

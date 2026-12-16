@@ -184,11 +184,31 @@ export function ClassicAccountDetail({
                         } else {
                           parts.push(text.emptyValue);
                         }
+                        if (probe.hardMismatch) {
+                          parts.push(
+                            locale === "zh-CN"
+                              ? "模型名失配"
+                              : "model mismatch",
+                          );
+                        }
+                        if (probe.mixedRouting) {
+                          parts.push(
+                            locale === "zh-CN"
+                              ? "混合路由"
+                              : "mixed routing",
+                          );
+                        }
                         if (
                           probe.confidence !== null &&
                           probe.confidence !== undefined
                         ) {
                           parts.push(`${(probe.confidence * 100).toFixed(1)}%`);
+                        } else if (
+                          probe.margin !== null &&
+                          probe.margin !== undefined
+                        ) {
+                          const sign = probe.margin >= 0 ? "+" : "";
+                          parts.push(`Δ${sign}${probe.margin.toFixed(2)}`);
                         }
                         if (
                           probe.ttftMs !== null &&
@@ -196,12 +216,17 @@ export function ClassicAccountDetail({
                         ) {
                           parts.push(`${probe.ttftMs}ms`);
                         }
+                        const probeTitle =
+                          probe.error ||
+                          (probe.upstreamResponseModel
+                            ? `response.model: ${probe.upstreamResponseModel}`
+                            : undefined);
                         return (
                           <div key={probe.targetModel}>
                             <dt>{probeName}</dt>
                             <dd
                               className={`detailFingerprintValue ${probeTone}`}
-                              title={probe.error || undefined}
+                              title={probeTitle}
                             >
                               {parts.join(" · ")}
                             </dd>

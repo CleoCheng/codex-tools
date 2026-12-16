@@ -12,10 +12,14 @@ fn events_with_health(
     mut upstream: UpstreamByteStream,
     health_target: Option<(ProxyStorageContext, ApiProxyUsageMetadata)>,
 ) -> Pin<Box<dyn Stream<Item = SseEvent> + Send>> {
+    let started_seq = health_target
+        .as_ref()
+        .map(|(storage, _)| current_proxy_health_failure_seq(storage))
+        .unwrap_or(0);
     Box::pin(stream! {
         let mut decoder = SseDecoder::default();
         let mut state = Termination::default();
-        let mut health_observer = StreamHealthObserver::default();
+        let mut health_observer = StreamHealthObserver::new(started_seq);
         while let Some(chunk) = upstream.next().await {
             match chunk {
                 Ok(chunk) => {

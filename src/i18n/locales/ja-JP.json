@@ -541,7 +541,11 @@
     },
     "fingerprint": {
       "modelsLabel": "検出モデル",
-      "fallbackModelsLabel": "フォールバックモデル（無効化しない）"
+      "fallbackModelsLabel": "フォールバックモデル（無効化しない）",
+      "bankLabel": "フィンガープリントモデル庫",
+      "bankDescription": "アプリ起動中に上流ミラーから自動でホット更新されます（再起動不要）。",
+      "bankRefreshAction": "今すぐ更新確認",
+      "bankRefreshing": "更新中..."
     },
     "launchCodexAfterSwitch": {
       "label": "切替後に Codex を起動",

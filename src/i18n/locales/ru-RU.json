@@ -541,7 +541,11 @@
     },
     "fingerprint": {
       "modelsLabel": "Модели проверки",
-      "fallbackModelsLabel": "Резервные модели (не отключать)"
+      "fallbackModelsLabel": "Резервные модели (не отключать)",
+      "bankLabel": "База отпечатков моделей",
+      "bankDescription": "Автоматически обновляется в фоне без перезапуска приложения.",
+      "bankRefreshAction": "Проверить",
+      "bankRefreshing": "Обновление..."
     },
     "launchCodexAfterSwitch": {
       "label": "Запускать Codex после переключения",

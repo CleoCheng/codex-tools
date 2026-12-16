@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type {
   AppSettings,
   AccountSummary,
+  FingerprintBankStatus,
   FingerprintProbeModelOption,
   InstalledEditorApp,
   ThemeMode,
@@ -17,6 +18,9 @@ export type SettingsPanelProps = {
   onOpenExternalUrl: (url: string) => void;
   settings: AppSettings;
   fingerprintProbeModelOptions?: FingerprintProbeModelOption[];
+  fingerprintBankStatus?: FingerprintBankStatus | null;
+  refreshingFingerprintBank?: boolean;
+  onRefreshFingerprintBank?: () => void;
   codexProxyBound?: boolean;
   accounts: AccountSummary[];
   installedEditorApps: InstalledEditorApp[];

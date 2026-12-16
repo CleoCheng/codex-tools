@@ -36,6 +36,7 @@ import type {
   CreateApiProxyKeyInput,
   CreateApiAccountInput,
   DeleteCodexSessionResult,
+  FingerprintBankStatus,
   FingerprintProbeModelOption,
   ImportAccountsResult,
   InstalledEditorApp,
@@ -81,6 +82,7 @@ const MAIN_WINDOW_VISIBILITY_CHANGED_EVENT = "main-window-visibility-changed";
 const PERIODIC_USAGE_REFRESHED_EVENT = "periodic-usage-refreshed";
 const AUTO_SWITCH_STATUS_EVENT = "auto-switch-status";
 const ACCOUNT_FINGERPRINT_PROGRESS_EVENT = "account-fingerprint-progress";
+const FINGERPRINT_BANK_UPDATED_EVENT = "fingerprint-bank-updated";
 const DEFAULT_API_PROXY_USAGE_RANGE: ApiProxyUsageRange = "24h";
 const DEFAULT_API_PROXY_USAGE_METRIC: ApiProxyUsageMetric = "calls";
 const API_PROXY_USAGE_RANGE_SECONDS: Record<ApiProxyUsageRange, number> = {
@@ -367,6 +369,10 @@ export function useCodexController(
     useState<FingerprintProbeModelOption[]>(() => [
       ...FALLBACK_FINGERPRINT_PROBE_MODEL_OPTIONS,
     ]);
+  const [fingerprintBankStatus, setFingerprintBankStatus] =
+    useState<FingerprintBankStatus | null>(null);
+  const [refreshingFingerprintBank, setRefreshingFingerprintBank] =
+    useState(false);
   const [renamingAccountId, setRenamingAccountId] = useState<string | null>(
     null,
   );
@@ -639,6 +645,64 @@ export function useCodexController(
     }
   }, []);
 
+  const loadFingerprintBankStatus = useCallback(async () => {
+    try {
+      const data = await projectCommands.current.invoke<FingerprintBankStatus>(
+        "get_fingerprint_bank_status",
+      );
+      setFingerprintBankStatus(data);
+    } catch {
+      // Keep null in preview or older backends.
+    }
+  }, []);
+
+  const onRefreshFingerprintBank = useCallback(async () => {
+    if (refreshingFingerprintBank) {
+      return;
+    }
+    setRefreshingFingerprintBank(true);
+    const isZh = locale === "zh-CN";
+    try {
+      const data = await projectCommands.current.invoke<FingerprintBankStatus>(
+        "refresh_fingerprint_bank",
+      );
+      setFingerprintBankStatus(data);
+      await loadFingerprintProbeModelOptions();
+      if (data.updated) {
+        setNotice({
+          type: "ok",
+          message: isZh
+            ? `指纹模型库已热更新（${data.modelCount} 个模型，GPT ${data.gptModelCount} 个），无需重启应用。`
+            : `Fingerprint model bank hot-reloaded (${data.modelCount} models, ${data.gptModelCount} GPT) with no restart needed.`,
+        });
+      } else {
+        setNotice({
+          type: "info",
+          message: isZh
+            ? `指纹模型库已是最新（${data.modelCount} 个模型）。`
+            : `Fingerprint model bank is already up to date (${data.modelCount} models).`,
+        });
+      }
+    } catch (error) {
+      const errText = localizeError(String(error));
+      setNotice({
+        type: "error",
+        message: isZh
+          ? `检查指纹模型库更新失败：${errText}`
+          : `Failed to check fingerprint model bank update: ${errText}`,
+      });
+      await loadFingerprintBankStatus();
+    } finally {
+      setRefreshingFingerprintBank(false);
+    }
+  }, [
+    loadFingerprintBankStatus,
+    loadFingerprintProbeModelOptions,
+    locale,
+    localizeError,
+    refreshingFingerprintBank,
+  ]);
+
   const loadOpencodeDesktopAppInstalled = useCallback(async () => {
     try {
       const installed = await projectCommands.current.invoke<boolean>(
@@ -769,6 +833,9 @@ export function useCodexController(
           });
           settingsRef.current = data;
           setSettings(data);
+          if (patch.fingerprintFallbackModels !== undefined) {
+            await loadAccounts().catch(() => {});
+          }
           if (!options?.silent) {
             setNotice({ type: "ok", message: copy.notices.settingsUpdated });
           }
@@ -796,7 +863,7 @@ export function useCodexController(
       );
       return run;
     },
-    [copy.notices, localizeError],
+    [copy.notices, loadAccounts, localizeError],
   );
 
   useEffect(() => {
@@ -1542,8 +1609,10 @@ export function useCodexController(
     void loadInstalledEditorApps();
     void loadOpencodeDesktopAppInstalled();
     void loadFingerprintProbeModelOptions();
+    void loadFingerprintBankStatus();
   }, [
     activeTab,
+    loadFingerprintBankStatus,
     loadFingerprintProbeModelOptions,
     loadInstalledEditorApps,
     loadOpencodeDesktopAppInstalled,
@@ -1872,6 +1941,37 @@ export function useCodexController(
       }
     };
   }, [applyImportResult, copy.notices, localizeError, localizeImportResult]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+
+    void listen<FingerprintBankStatus>(
+      FINGERPRINT_BANK_UPDATED_EVENT,
+      (event) => {
+        if (disposed) {
+          return;
+        }
+        setFingerprintBankStatus(event.payload);
+        void loadFingerprintProbeModelOptions();
+      },
+    )
+      .then((fn) => {
+        if (disposed) {
+          void fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        void unlisten();
+      }
+    };
+  }, [loadFingerprintProbeModelOptions]);
 
   useEffect(() => {
     let disposed = false;
@@ -3810,6 +3910,9 @@ export function useCodexController(
     probingAccountKeys,
     probingAllFingerprints,
     fingerprintProbeModelOptions,
+    fingerprintBankStatus,
+    refreshingFingerprintBank,
+    onRefreshFingerprintBank,
     onProbeAccountFingerprints,
     onDelete,
     onWarmupAccount,

@@ -541,7 +541,11 @@
     },
     "fingerprint": {
       "modelsLabel": "검사 모델",
-      "fallbackModelsLabel": "대체 허용 모델 (비활성화 안 함)"
+      "fallbackModelsLabel": "대체 허용 모델 (비활성화 안 함)",
+      "bankLabel": "지문 모델 라이브러리",
+      "bankDescription": "앱이 실행 중일 때 업스트림 미러에서 자동으로 핫 업데이트됩니다(재시작 불필요).",
+      "bankRefreshAction": "지금 확인",
+      "bankRefreshing": "업데이트 중..."
     },
     "launchCodexAfterSwitch": {
       "label": "전환 후 Codex 실행",

@@ -8,11 +8,14 @@
 //! 判定细节见 `auto_switch_continue` 模块。
 
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use tauri::AppHandle;
 use tauri::Emitter;
 
 use crate::auto_switch_continue;
+use crate::models::AccountFingerprintSummary;
 use crate::models::AccountSourceKind;
 use crate::models::AccountSummary;
 use crate::state::AppState;
@@ -204,10 +207,33 @@ fn remaining_score(value: Option<f64>) -> f64 {
     value.unwrap_or(-1.0)
 }
 
-fn pick_switch_candidate(
+fn candidate_fingerprint_tier(
+    account: &AccountSummary,
+    fingerprints: &HashMap<String, AccountFingerprintSummary>,
+) -> u8 {
+    if let Some(summary) = fingerprints.get(&account.account_key) {
+        if summary.has_blocking_degradation() {
+            return 3;
+        }
+        if crate::fingerprint::is_account_temporarily_deprioritized(&account.account_key) {
+            return 2;
+        }
+        if summary.uncertain || summary.fallback_matched {
+            return 1;
+        }
+        return 0;
+    }
+    if crate::fingerprint::is_account_temporarily_deprioritized(&account.account_key) {
+        return 2;
+    }
+    0
+}
+
+fn pick_switch_candidate_with_fingerprints(
     summaries: &[AccountSummary],
     exhausted: WindowKind,
     current_id: &str,
+    fingerprints: &HashMap<String, AccountFingerprintSummary>,
 ) -> Option<AccountSummary> {
     let mut candidates = summaries
         .iter()
@@ -232,26 +258,47 @@ fn pick_switch_candidate(
         .cloned()
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| {
+        let left_tier = candidate_fingerprint_tier(left, fingerprints);
+        let right_tier = candidate_fingerprint_tier(right, fingerprints);
         let left_week = remaining_score(WindowKind::OneWeek.remaining(left));
         let right_week = remaining_score(WindowKind::OneWeek.remaining(right));
         let left_five = remaining_score(WindowKind::FiveHour.remaining(left));
         let right_five = remaining_score(WindowKind::FiveHour.remaining(right));
-        right_week
-            .total_cmp(&left_week)
-            .then(right_five.total_cmp(&left_five))
+        left_tier
+            .cmp(&right_tier)
+            .then_with(|| right_week.total_cmp(&left_week))
+            .then_with(|| right_five.total_cmp(&left_five))
             .then_with(|| left.label.cmp(&right.label))
     });
     candidates.into_iter().next()
 }
 
+#[cfg(test)]
+fn pick_switch_candidate(
+    summaries: &[AccountSummary],
+    exhausted: WindowKind,
+    current_id: &str,
+) -> Option<AccountSummary> {
+    pick_switch_candidate_with_fingerprints(summaries, exhausted, current_id, &HashMap::new())
+}
+
 // 刷新入口与执行入口共用同一个计划，先确认存在可用目标，再修改运行状态。
+fn auto_switch_plan_with_fingerprints<'a>(
+    summaries: &'a [AccountSummary],
+    fingerprints: &HashMap<String, AccountFingerprintSummary>,
+) -> Option<(&'a AccountSummary, WindowKind, AccountSummary)> {
+    let current = summaries.iter().find(|account| account.is_current)?;
+    let exhausted = exhausted_window(current)?;
+    let target =
+        pick_switch_candidate_with_fingerprints(summaries, exhausted, &current.id, fingerprints)?;
+    Some((current, exhausted, target))
+}
+
+#[cfg(test)]
 fn auto_switch_plan(
     summaries: &[AccountSummary],
 ) -> Option<(&AccountSummary, WindowKind, AccountSummary)> {
-    let current = summaries.iter().find(|account| account.is_current)?;
-    let exhausted = exhausted_window(current)?;
-    let target = pick_switch_candidate(summaries, exhausted, &current.id)?;
-    Some((current, exhausted, target))
+    auto_switch_plan_with_fingerprints(summaries, &HashMap::new())
 }
 
 async fn update_status(
@@ -287,16 +334,21 @@ pub(crate) async fn should_check_auto_switch(
     if crate::profile_files::is_codex_using_api_proxy() {
         return false;
     }
-    let enabled = {
+    let (enabled, fingerprints) = {
         let _guard = state.store_lock.lock().await;
         store::load_store(app)
-            .map(|store| store.settings.auto_switch_on_exhaustion)
-            .unwrap_or(false)
+            .map(|store| {
+                (
+                    store.settings.auto_switch_on_exhaustion,
+                    store.settings.account_fingerprints,
+                )
+            })
+            .unwrap_or_default()
     };
     if !enabled {
         return false;
     }
-    auto_switch_plan(summaries).is_some()
+    auto_switch_plan_with_fingerprints(summaries, &fingerprints).is_some()
 }
 
 pub(crate) async fn run_auto_switch(app: &AppHandle, state: &AppState, summaries: &[AccountSummary]) {
@@ -317,7 +369,9 @@ pub(crate) async fn run_auto_switch(app: &AppHandle, state: &AppState, summaries
         return;
     }
 
-    let Some((current, exhausted, target)) = auto_switch_plan(summaries) else {
+    let Some((current, exhausted, target)) =
+        auto_switch_plan_with_fingerprints(summaries, &settings.account_fingerprints)
+    else {
         return;
     };
 
@@ -848,5 +902,99 @@ mod tests {
             },
         ];
         assert!(pick_switch_candidate(&only_disabled, WindowKind::FiveHour, "current").is_none());
+    }
+
+    #[test]
+    fn auto_switch_prefers_clean_accounts_over_uncertain_or_fallback_fingerprints() {
+        let mut fallback_rich = account("fallback-rich", false, Some(5.0), Some(5.0));
+        fallback_rich.account_key = "fb@example.com|acc1".to_string();
+        let mut clean_normal = account("clean-normal", false, Some(40.0), Some(40.0));
+        clean_normal.account_key = "clean@example.com|acc2".to_string();
+
+        let summaries = vec![
+            account("current", true, Some(100.0), Some(10.0)),
+            fallback_rich,
+            clean_normal,
+        ];
+
+        let mut fingerprints = HashMap::new();
+        fingerprints.insert(
+            "fb@example.com|acc1".to_string(),
+            AccountFingerprintSummary {
+                degraded: true,
+                uncertain: false,
+                fallback_matched: true,
+                target_model: "gpt-6.3-astra".to_string(),
+                detected_model: "gpt-6.2-astra".to_string(),
+                detected_model_id: "gpt-6.2-astra".to_string(),
+                confidence: Some(0.95),
+                score: Some(3.8),
+                runner_up_model: None,
+                runner_up_score: None,
+                valid_samples: 3,
+                total_samples: 3,
+                ttft_ms: Some(1000),
+                checked_at: 100,
+                error: None,
+                probes: Vec::new(),
+                sol: None,
+                astra: None,
+                auto_disabled_by_fingerprint: false,
+                auto_disabled_at: None,
+                recovery_attempts: 0,
+                next_recovery_at: None,
+            },
+        );
+        fingerprints.insert(
+            "clean@example.com|acc2".to_string(),
+            AccountFingerprintSummary {
+                degraded: false,
+                uncertain: false,
+                fallback_matched: false,
+                target_model: "gpt-6.3-astra".to_string(),
+                detected_model: "gpt-6.3-astra".to_string(),
+                detected_model_id: "gpt-6.3-astra".to_string(),
+                confidence: Some(0.99),
+                score: Some(4.0),
+                runner_up_model: None,
+                runner_up_score: None,
+                valid_samples: 3,
+                total_samples: 3,
+                ttft_ms: Some(1000),
+                checked_at: 100,
+                error: None,
+                probes: Vec::new(),
+                sol: None,
+                astra: None,
+                auto_disabled_by_fingerprint: false,
+                auto_disabled_at: None,
+                recovery_attempts: 0,
+                next_recovery_at: None,
+            },
+        );
+
+        // Clean candidate wins over fallback candidate even if fallback candidate has more quota.
+        let picked = pick_switch_candidate_with_fingerprints(
+            &summaries,
+            WindowKind::FiveHour,
+            "current",
+            &fingerprints,
+        )
+        .expect("should pick clean candidate");
+        assert_eq!(picked.id, "clean-normal");
+
+        // If only the fallback candidate remains, soft preference still allows switching to it.
+        let only_fallback = vec![
+            account("current", true, Some(100.0), Some(10.0)),
+            summaries[1].clone(),
+        ];
+        let picked_fallback = pick_switch_candidate_with_fingerprints(
+            &only_fallback,
+            WindowKind::FiveHour,
+            "current",
+            &fingerprints,
+        )
+        .expect("fallback candidate still usable when no clean account exists");
+        assert_eq!(picked_fallback.id, "fallback-rich");
     }
 }

@@ -1507,6 +1507,10 @@
   font-size: 0.72rem;
 }
 
+.fingerprintBankMeta {
+  font-family: var(--font-mono);
+}
+
 .settingRowWindowsTaskbar {
   align-items: start;
   min-height: 96px;

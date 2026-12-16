@@ -541,7 +541,11 @@
     },
     "fingerprint": {
       "modelsLabel": "检测模型",
-      "fallbackModelsLabel": "兜底模型（不停用）"
+      "fallbackModelsLabel": "兜底模型（不停用）",
+      "bankLabel": "指纹模型库",
+      "bankDescription": "应用运行期间自动从上游镜像热更新，无需重启。",
+      "bankRefreshAction": "检查更新",
+      "bankRefreshing": "更新中..."
     },
     "launchCodexAfterSwitch": {
       "label": "切换后启动 Codex",

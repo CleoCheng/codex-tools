@@ -802,6 +802,16 @@ async fn list_fingerprint_probe_model_options(
 }
 
 #[tauri::command]
+async fn get_fingerprint_bank_status() -> Result<models::FingerprintBankStatus, String> {
+    fingerprint::get_fingerprint_bank_status_internal()
+}
+
+#[tauri::command]
+async fn refresh_fingerprint_bank(app: AppHandle) -> Result<models::FingerprintBankStatus, String> {
+    fingerprint::refresh_fingerprint_bank_internal(Some(&app)).await
+}
+
+#[tauri::command]
 async fn refresh_all_usage(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3423,6 +3433,8 @@ pub fn run() {
             if store_ready {
                 tray::setup_system_tray(app.handle())?;
             }
+            fingerprint::init_fingerprint_bank_on_startup(app.handle());
+            fingerprint::start_fingerprint_bank_auto_update_loop(app.handle().clone());
             start_periodic_usage_refresh_loop(app.handle().clone());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -3445,6 +3457,8 @@ pub fn run() {
             update_account_api_proxy_enabled,
             probe_account_fingerprints,
             list_fingerprint_probe_model_options,
+            get_fingerprint_bank_status,
+            refresh_fingerprint_bank,
             refresh_all_usage,
             get_auto_switch_status,
             warmup_account,

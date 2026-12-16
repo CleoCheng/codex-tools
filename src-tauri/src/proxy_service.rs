@@ -278,6 +278,7 @@ pub(crate) struct ProxySentinelObservation {
     pub(crate) response_model: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
     pub(crate) input_tokens: Option<i64>,
+    pub(crate) cached_input_tokens: Option<i64>,
     pub(crate) output_tokens: Option<i64>,
     pub(crate) reasoning_tokens: Option<i64>,
 }
@@ -310,15 +311,21 @@ pub(crate) struct AccountHealthEntry {
     pub(crate) cooldown_until: i64,
     pub(crate) consecutive_failures: u32,
     pub(crate) last_failed_at: i64,
+    pub(crate) last_failed_seq: u64,
     pub(crate) last_reason: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ProxyAccountHealth {
     entries: HashMap<String, AccountHealthEntry>,
+    failure_seq: u64,
 }
 
 impl ProxyAccountHealth {
+    pub(crate) fn current_failure_seq(&self) -> u64 {
+        self.failure_seq
+    }
+
     pub(crate) fn record_failure(
         &mut self,
         account_key: &str,
@@ -326,6 +333,8 @@ impl ProxyAccountHealth {
         retry_after_secs: Option<i64>,
         now: i64,
     ) -> (i64, u32) {
+        self.failure_seq = self.failure_seq.saturating_add(1);
+        let failure_seq = self.failure_seq;
         let entry = self.entries.entry(account_key.to_string()).or_default();
         if entry.last_failed_at > 0
             && now.saturating_sub(entry.last_failed_at) >= ACCOUNT_HEALTH_FAILURE_DECAY_SECS
@@ -334,6 +343,7 @@ impl ProxyAccountHealth {
         }
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_failed_at = now;
+        entry.last_failed_seq = failure_seq;
         entry.last_reason = Some(reason.to_string());
 
         let duration = match retry_after_secs {
@@ -350,6 +360,17 @@ impl ProxyAccountHealth {
     }
 
     pub(crate) fn record_success(&mut self, account_key: &str) {
+        self.entries.remove(account_key);
+    }
+
+    /// 仅当该账号在本次流启动之后未发生更新的失败时，才用本次成功清除历史冷却，
+    /// 避免并发旧请求完成时把刚触发的 `server_is_overloaded` 冷却抹掉。
+    pub(crate) fn record_success_since(&mut self, account_key: &str, started_seq: u64) {
+        if let Some(entry) = self.entries.get(account_key) {
+            if entry.last_failed_seq > started_seq {
+                return;
+            }
+        }
         self.entries.remove(account_key);
     }
 
@@ -421,6 +442,15 @@ fn record_proxy_account_failure(
     until
 }
 
+pub(super) fn current_proxy_health_failure_seq(storage: &ProxyStorageContext) -> u64 {
+    storage
+        .account_health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .current_failure_seq()
+}
+
+#[cfg(test)]
 pub(super) fn record_proxy_account_success_for_key(
     storage: &ProxyStorageContext,
     account_key: Option<&str>,
@@ -431,6 +461,20 @@ pub(super) fn record_proxy_account_success_for_key(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.record_success(key);
+    }
+}
+
+pub(super) fn record_proxy_account_success_since(
+    storage: &ProxyStorageContext,
+    account_key: Option<&str>,
+    started_seq: u64,
+) {
+    if let Some(key) = account_key {
+        let mut guard = storage
+            .account_health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record_success_since(key, started_seq);
     }
 }
 
@@ -665,7 +709,17 @@ pub(super) fn sse_event_type_name<'a>(event: &'a SseEvent, parsed: Option<&'a Va
 pub(super) fn is_sse_opening_control_event(event_type: &str) -> bool {
     matches!(
         event_type,
-        "" | "response.created" | "response.in_progress" | "response.queued" | "response.metadata" | "ping" | "keepalive"
+        "" | "response.created"
+            | "response.in_progress"
+            | "response.queued"
+            | "response.metadata"
+            | "response.rate_limits"
+            | "response.keepalive"
+            | "codex.rate_limits"
+            | "rate_limits"
+            | "ping"
+            | "keepalive"
+            | "heartbeat"
     )
 }
 
@@ -2401,6 +2455,7 @@ async fn execute_non_streaming_codex_request(
 ) -> Result<NonStreamingCodexResult, Response<Body>> {
     let mut excluded_account_keys = HashSet::new();
     for attempt in 0..=MAX_DEGRADED_REPLAYS {
+        let attempt_started_seq = current_proxy_health_failure_seq(&context.storage);
         let (candidate, upstream_response, has_alternative_candidate) =
             send_codex_request_over_candidates_with_exclusions(
                 context,
@@ -2463,13 +2518,18 @@ async fn execute_non_streaming_codex_request(
         let response_model = response_model_from_value(&completed);
         let usage = api_proxy_usage_tokens_from_response(&completed);
 
+        let fallback_models = current_proxy_fallback_models();
         let can_replay = attempt < MAX_DEGRADED_REPLAYS
             && has_alternative_candidate
             && matches!(&candidate.source_kind, AccountSourceKind::Chatgpt);
 
         if can_replay {
             if let Some(ref model_name) = response_model {
-                if is_upstream_response_model_degraded(&usage_metadata.model, model_name) {
+                if is_upstream_response_model_degraded_with_fallbacks(
+                    &usage_metadata.model,
+                    model_name,
+                    &fallback_models,
+                ) {
                     log::warn!(
                         "非流式响应检测到模型降级 account={} requested={} response_model={}，将丢弃当前结果并回调其他账号重放 (attempt={})",
                         candidate.label,
@@ -2508,9 +2568,10 @@ async fn execute_non_streaming_codex_request(
                     excluded_account_keys.insert(candidate.account_key);
                     continue;
                 }
-                record_proxy_account_success_for_key(
+                record_proxy_account_success_since(
                     &context.storage,
                     Some(&candidate.account_key),
+                    attempt_started_seq,
                 );
                 update_proxy_target(context, &candidate).await;
                 update_proxy_error(context, None).await;
@@ -2527,7 +2588,11 @@ async fn execute_non_streaming_codex_request(
             }
         }
 
-        record_proxy_account_success_for_key(&context.storage, Some(&candidate.account_key));
+        record_proxy_account_success_since(
+            &context.storage,
+            Some(&candidate.account_key),
+            attempt_started_seq,
+        );
         update_proxy_target(context, &candidate).await;
         update_proxy_error(context, None).await;
         if let Some(usage_breakdown) = usage {
@@ -2543,6 +2608,21 @@ async fn execute_non_streaming_codex_request(
                 usage_breakdown,
             )
             .await;
+        } else if let Some(ref model_name) = response_model {
+            if is_upstream_response_model_degraded_with_fallbacks(
+                &usage_metadata.model,
+                model_name,
+                &fallback_models,
+            ) {
+                trigger_mismatch_quarantine(
+                    &context.storage,
+                    &candidate,
+                    &usage_metadata.model,
+                    model_name,
+                    usage_metadata.reasoning_effort.clone(),
+                    None,
+                );
+            }
         }
         return Ok(NonStreamingCodexResult {
             upstream_headers,
@@ -2565,6 +2645,7 @@ async fn fetch_compact_upstream_response(
 ) -> CompactUpstreamResult {
     let mut excluded_account_keys = HashSet::new();
     for attempt in 0..=MAX_DEGRADED_REPLAYS {
+        let attempt_started_seq = current_proxy_health_failure_seq(&context.storage);
         let (candidate, upstream_response, has_alternative_candidate) =
             match send_codex_request_over_candidates_with_exclusions(
                 context,
@@ -2593,15 +2674,17 @@ async fn fetch_compact_upstream_response(
         let compact_response =
             parse_compact_upstream_response(&upstream_body).map_err(CompactUpstreamFailure::gateway)?;
 
-        if attempt < MAX_DEGRADED_REPLAYS
-            && has_alternative_candidate
-            && matches!(&candidate.source_kind, AccountSourceKind::Chatgpt)
-        {
+        if matches!(&candidate.source_kind, AccountSourceKind::Chatgpt) {
             if let (Some(req_model), Some(resp_model)) = (
                 upstream_payload.get("model").and_then(Value::as_str),
                 response_model_from_value(&compact_response),
             ) {
-                if is_upstream_response_model_degraded(req_model, &resp_model) {
+                let fallback_models = current_proxy_fallback_models();
+                if is_upstream_response_model_degraded_with_fallbacks(
+                    req_model,
+                    &resp_model,
+                    &fallback_models,
+                ) {
                     let usage = api_proxy_usage_tokens_from_response(&compact_response);
                     trigger_mismatch_quarantine(
                         &context.storage,
@@ -2611,12 +2694,19 @@ async fn fetch_compact_upstream_response(
                         api_proxy_reasoning_effort_from_payload(upstream_payload),
                         usage.as_ref(),
                     );
-                    excluded_account_keys.insert(candidate.account_key);
-                    continue;
+                    if attempt < MAX_DEGRADED_REPLAYS && has_alternative_candidate {
+                        excluded_account_keys.insert(candidate.account_key);
+                        continue;
+                    }
                 }
             }
         }
 
+        record_proxy_account_success_since(
+            &context.storage,
+            Some(&candidate.account_key),
+            attempt_started_seq,
+        );
         return Ok((candidate, compact_response, upstream_headers));
     }
 
@@ -5402,11 +5492,17 @@ impl CodexUpstreamEndpoint {
     }
 }
 
-const SSE_PREFLIGHT_MAX_EVENTS: usize = 12;
+const SSE_PREFLIGHT_MAX_EVENTS: usize = 16;
 const SSE_PREFLIGHT_MAX_BYTES: usize = 256 * 1024;
+/// 上游 `server_is_overloaded` / `model_at_capacity` 常在 HTTP 200 + `response.created` 后 5~10 秒才发出；
+/// 仅在收到首条实质内容/推理进度事件前缓冲控制帧，对真实首字延迟零额外开销，15 秒窗口可拦截绝大多数延迟过载并透明换号。
 const SSE_PREFLIGHT_POST_OPENING_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(15_000);
+const SSE_PREFLIGHT_MIN_ATTEMPT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(3_000);
-const MAX_SSE_PREFLIGHT_RETRIES: usize = 6;
+const SSE_PREFLIGHT_TOTAL_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(45_000);
+const MAX_SSE_PREFLIGHT_RETRIES: usize = 12;
 const MAX_DEGRADED_REPLAYS: usize = 2;
 
 enum ResponsesStreamPreflight {
@@ -5438,9 +5534,18 @@ async fn preflight_codex_responses_stream(
     upstream: CodexUpstreamResponse,
     requested_model: Option<&str>,
 ) -> ResponsesStreamPreflight {
-    preflight_codex_responses_stream_with_timeout(
+    preflight_codex_responses_stream_with_fallbacks(upstream, requested_model, &[]).await
+}
+
+async fn preflight_codex_responses_stream_with_fallbacks(
+    upstream: CodexUpstreamResponse,
+    requested_model: Option<&str>,
+    fallback_models: &[String],
+) -> ResponsesStreamPreflight {
+    preflight_codex_responses_stream_with_timeout_and_fallbacks(
         upstream,
         requested_model,
+        fallback_models,
         SSE_PREFLIGHT_POST_OPENING_TIMEOUT,
     )
     .await
@@ -5449,6 +5554,21 @@ async fn preflight_codex_responses_stream(
 async fn preflight_codex_responses_stream_with_timeout(
     upstream: CodexUpstreamResponse,
     requested_model: Option<&str>,
+    preflight_timeout: std::time::Duration,
+) -> ResponsesStreamPreflight {
+    preflight_codex_responses_stream_with_timeout_and_fallbacks(
+        upstream,
+        requested_model,
+        &[],
+        preflight_timeout,
+    )
+    .await
+}
+
+async fn preflight_codex_responses_stream_with_timeout_and_fallbacks(
+    upstream: CodexUpstreamResponse,
+    requested_model: Option<&str>,
+    fallback_models: &[String],
     preflight_timeout: std::time::Duration,
 ) -> ResponsesStreamPreflight {
     let (headers, mut stream) = upstream.into_stream();
@@ -5480,7 +5600,11 @@ async fn preflight_codex_responses_stream_with_timeout(
                     if inspected_model.is_none() {
                         if let Some(model) = api_proxy_response_model_from_sse_event(&event) {
                             if let Some(req_model) = requested_model {
-                                if is_upstream_response_model_degraded(req_model, &model) {
+                                if is_upstream_response_model_degraded_with_fallbacks(
+                                    req_model,
+                                    &model,
+                                    fallback_models,
+                                ) {
                                     return ResponsesStreamPreflight::DegradedModel {
                                         response_model: model,
                                     };
@@ -5520,7 +5644,11 @@ async fn preflight_codex_responses_stream_with_timeout(
                     if inspected_model.is_none() {
                         if let Some(model) = api_proxy_response_model_from_sse_event(&event) {
                             if let Some(req_model) = requested_model {
-                                if is_upstream_response_model_degraded(req_model, &model) {
+                                if is_upstream_response_model_degraded_with_fallbacks(
+                                    req_model,
+                                    &model,
+                                    fallback_models,
+                                ) {
                                     return ResponsesStreamPreflight::DegradedModel {
                                         response_model: model,
                                     };
@@ -5656,6 +5784,7 @@ async fn send_codex_request_over_candidates_with_exclusions(
     let mut attempt_errors = Vec::new();
     let mut retriable_failures = Vec::new();
     let mut sse_preflight_retries = 0usize;
+    let preflight_budget_deadline = tokio::time::Instant::now() + SSE_PREFLIGHT_TOTAL_BUDGET;
     let requested_model = payload.get("model").and_then(Value::as_str);
 
     'candidates: for (candidate_index, mut candidate) in candidates.iter().cloned().enumerate() {
@@ -5710,7 +5839,19 @@ async fn send_codex_request_over_candidates_with_exclusions(
                     } else {
                         None
                     };
-                    match preflight_codex_responses_stream(upstream, degraded_check_model).await {
+                    let remaining_budget = preflight_budget_deadline
+                        .saturating_duration_since(tokio::time::Instant::now());
+                    let attempt_preflight_timeout = remaining_budget
+                        .min(SSE_PREFLIGHT_POST_OPENING_TIMEOUT)
+                        .max(SSE_PREFLIGHT_MIN_ATTEMPT_TIMEOUT);
+                    match preflight_codex_responses_stream_with_timeout_and_fallbacks(
+                        upstream,
+                        degraded_check_model,
+                        &selection.settings.fingerprint_fallback_models,
+                        attempt_preflight_timeout,
+                    )
+                    .await
+                    {
                         ResponsesStreamPreflight::Ready(stream_response) => stream_response,
                         ResponsesStreamPreflight::DegradedModel { response_model } => {
                             let req_model = degraded_check_model.unwrap_or("unknown");
@@ -6127,6 +6268,8 @@ async fn load_proxy_candidate_selection(
     let store = load_store_from_path(&account_store_path_from_data_dir(&storage.data_dir))?;
     let load_balance = ProxyLoadBalanceConfig::from_settings(&store.settings);
     let settings = store.settings.clone();
+    #[cfg(feature = "desktop")]
+    crate::fingerprint::sync_runtime_fallback_models(&settings.fingerprint_fallback_models);
 
     let mut deduped: HashMap<String, ProxyCandidate> = HashMap::new();
     let mut accounts = store.accounts;
@@ -6208,6 +6351,17 @@ pub(crate) fn normalize_model_for_fingerprint(model: &str) -> String {
     model_catalog::normalize_model_for_client(base)
 }
 
+fn current_proxy_fallback_models() -> Vec<String> {
+    #[cfg(feature = "desktop")]
+    {
+        crate::fingerprint::current_runtime_fallback_models()
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        Vec::new()
+    }
+}
+
 pub(crate) fn is_upstream_response_model_degraded(
     requested_model: &str,
     response_model: &str,
@@ -6229,6 +6383,30 @@ pub(crate) fn is_upstream_response_model_degraded(
         );
     }
     resp != req
+}
+
+pub(crate) fn is_upstream_response_model_degraded_with_fallbacks(
+    requested_model: &str,
+    response_model: &str,
+    fallback_models: &[String],
+) -> bool {
+    if !is_upstream_response_model_degraded(requested_model, response_model) {
+        return false;
+    }
+    if fallback_models.is_empty() {
+        return true;
+    }
+    let resp_base = strip_dated_snapshot_suffix(response_model.trim()).to_ascii_lowercase();
+    let resp = model_catalog::normalize_model_for_client(&resp_base);
+    let matched_fallback = fallback_models.iter().any(|candidate| {
+        let cand_base = strip_dated_snapshot_suffix(candidate.trim()).to_ascii_lowercase();
+        let cand = model_catalog::normalize_model_for_client(&cand_base);
+        !cand.is_empty()
+            && (cand == resp
+                || ((cand == "gpt-6.1-sol" || cand == "gpt-6-astra")
+                    && (resp == "gpt-6.1-sol" || resp == "gpt-6-astra")))
+    });
+    !matched_fallback
 }
 
 fn api_proxy_disabled_model_set(settings: &AppSettings) -> HashSet<String> {
@@ -7097,6 +7275,13 @@ fn classify_retriable_failure(status: StatusCode, body: &Bytes) -> Option<RetryF
         });
     }
 
+    if contains_capacity_or_overload_signal(&signals.normalized) {
+        return Some(RetryFailureInfo {
+            category: RetryFailureCategory::UpstreamRejected,
+            detail: format!("上游过载/满载：{}", signals.brief),
+        });
+    }
+
     if status == StatusCode::UNAUTHORIZED || contains_auth_signal(&signals.normalized) {
         return Some(RetryFailureInfo {
             category: RetryFailureCategory::Authentication,
@@ -7197,6 +7382,15 @@ fn contains_rate_limit_signal(text: &str) -> bool {
         || text.contains("tokens per min")
         || text.contains("retry after")
         || text.contains("requests too quickly")
+}
+
+fn contains_capacity_or_overload_signal(text: &str) -> bool {
+    text.contains("at capacity")
+        || text.contains("model_at_capacity")
+        || text.contains("server_is_overloaded")
+        || text.contains("overloaded_error")
+        || text.contains("currently overloaded")
+        || text.contains("temporarily unavailable")
 }
 
 fn contains_model_restriction_signal(text: &str) -> bool {
@@ -7652,6 +7846,7 @@ fn dispatch_proxy_sentinel(
                 response_model,
                 reasoning_effort: metadata.reasoning_effort.clone(),
                 input_tokens: usage.input_tokens,
+                cached_input_tokens: usage.cached_input_tokens,
                 output_tokens: usage.output_tokens,
                 reasoning_tokens: usage.reasoning_tokens,
             },
@@ -7732,6 +7927,7 @@ fn trigger_mismatch_quarantine(
                 response_model: Some(response_model.to_string()),
                 reasoning_effort,
                 input_tokens: usage.and_then(|u| u.input_tokens),
+                cached_input_tokens: usage.and_then(|u| u.cached_input_tokens),
                 output_tokens: usage.and_then(|u| u.output_tokens),
                 reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
             },
@@ -7802,6 +7998,26 @@ async fn maybe_record_stream_usage_tokens(
         return;
     }
     let Some(usage) = api_proxy_usage_tokens_from_sse_event(event) else {
+        // 即使终止事件缺少 usage 字段，仍检查 response.model 以免漏报上游明牌模型降级。
+        if is_responses_terminal_event(event) {
+            if let Some(response_model) = api_proxy_response_model_from_sse_event(event) {
+                let fallback_models = current_proxy_fallback_models();
+                if is_upstream_response_model_degraded_with_fallbacks(
+                    &metadata.model,
+                    &response_model,
+                    &fallback_models,
+                ) {
+                    let empty_usage = ApiProxyTokenUsageBreakdown {
+                        total_tokens: 0,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cached_input_tokens: None,
+                        reasoning_tokens: None,
+                    };
+                    notify_proxy_sentinel(storage, metadata, &empty_usage, Some(response_model));
+                }
+            }
+        }
         return;
     };
 
@@ -9162,6 +9378,7 @@ fn build_sse_bytes_response(
 
 #[derive(Default)]
 struct StreamHealthObserver {
+    started_seq: u64,
     saw_content: bool,
     completed: bool,
     failure: Option<SseFailureInfo>,
@@ -9169,6 +9386,13 @@ struct StreamHealthObserver {
 }
 
 impl StreamHealthObserver {
+    fn new(started_seq: u64) -> Self {
+        Self {
+            started_seq,
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, event: &SseEvent) {
         if self.failure.is_none() {
             if let Some(failure) = inspect_sse_event_failure(event) {
@@ -9204,7 +9428,7 @@ impl StreamHealthObserver {
             return;
         };
         if self.completed {
-            record_proxy_account_success_for_key(storage, Some(account_key));
+            record_proxy_account_success_since(storage, Some(account_key), self.started_seq);
             log::info!(
                 "API proxy stream finished route={} account={} sse_outcome=completed",
                 metadata.route,
@@ -9254,10 +9478,11 @@ fn build_chat_streaming_response(
     usage_metadata: ApiProxyUsageMetadata,
 ) -> Response<Body> {
     let (upstream_headers, mut upstream_stream) = upstream.into_stream();
+    let started_seq = current_proxy_health_failure_seq(&usage_storage);
     let output = stream! {
         let mut decoder = SseDecoder::default();
         let mut state = ChatStreamState::default();
-        let mut health_observer = StreamHealthObserver::default();
+        let mut health_observer = StreamHealthObserver::new(started_seq);
         let mut recorded_usage = false;
 
         while let Some(chunk) = upstream_stream.next().await {
@@ -9334,10 +9559,11 @@ fn build_anthropic_streaming_response(
     usage_metadata: ApiProxyUsageMetadata,
 ) -> Response<Body> {
     let (upstream_headers, mut upstream_stream) = upstream.into_stream();
+    let started_seq = current_proxy_health_failure_seq(&usage_storage);
     let output = stream! {
         let mut decoder = SseDecoder::default();
         let mut state = AnthropicStreamState::default();
-        let mut health_observer = StreamHealthObserver::default();
+        let mut health_observer = StreamHealthObserver::new(started_seq);
         let mut recorded_usage = false;
 
         while let Some(chunk) = upstream_stream.next().await {
@@ -14805,5 +15031,127 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn sse_preflight_honors_fingerprint_fallback_models_and_blocks_non_fallbacks() {
+        assert!(!super::is_upstream_response_model_degraded_with_fallbacks(
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            &["gpt-6.2-astra".to_string()],
+        ));
+        assert!(super::is_upstream_response_model_degraded_with_fallbacks(
+            "gpt-6.3-astra",
+            "gpt-5.6-luna",
+            &["gpt-6.2-astra".to_string()],
+        ));
+
+        let make_stream = |model: &str| {
+            let sse = format!(
+                concat!(
+                    "event: response.created\n",
+                    "data: {{\"type\":\"response.created\",\"sequence_number\":0,\"response\":{{\"id\":\"r_1\",\"model\":\"{}\",\"status\":\"in_progress\"}}}}\n\n",
+                    "event: response.output_text.delta\n",
+                    "data: {{\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"delta\":\"ok\"}}\n\n"
+                ),
+                model
+            );
+            CodexUpstreamResponse::EventStream {
+                headers: HeaderMap::new(),
+                stream: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(sse))])),
+            }
+        };
+
+        // Allowed fallback model passes preflight cleanly.
+        let allowed = super::preflight_codex_responses_stream_with_fallbacks(
+            make_stream("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
+            &["gpt-6.2-astra".to_string()],
+        )
+        .await;
+        assert!(matches!(allowed, ResponsesStreamPreflight::Ready(_)));
+
+        // Non-fallback degraded model is intercepted during preflight.
+        let blocked = super::preflight_codex_responses_stream_with_fallbacks(
+            make_stream("gpt-5.6-luna"),
+            Some("gpt-6.3-astra"),
+            &["gpt-6.2-astra".to_string()],
+        )
+        .await;
+        assert!(matches!(
+            blocked,
+            ResponsesStreamPreflight::DegradedModel { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_preflight_waits_through_control_events_and_preserves_newer_concurrent_cooldown() {
+        assert!(
+            super::SSE_PREFLIGHT_POST_OPENING_TIMEOUT >= std::time::Duration::from_secs(15),
+            "preflight opening window must cover 5-10s delayed server_is_overloaded rejections"
+        );
+        assert!(super::MAX_SSE_PREFLIGHT_RETRIES >= 12);
+
+        // Non-5xx HTTP capacity rejection must still be classified as retriable for account failover.
+        let capacity_400 = super::classify_retriable_failure(
+            StatusCode::BAD_REQUEST,
+            &Bytes::from_static(
+                br#"{"error":{"message":"Selected model is at capacity. Please try a different model.","code":"model_at_capacity"}}"#,
+            ),
+        );
+        assert!(matches!(
+            capacity_400,
+            Some(ref info) if info.category == super::RetryFailureCategory::UpstreamRejected
+        ));
+
+        // Control/metadata events like codex.rate_limits must NOT prematurely release preflight
+        // before a delayed server_is_overloaded arrives.
+        let delayed_stream = async_stream::stream! {
+            yield Ok::<Bytes, String>(Bytes::from_static(
+                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_cap\",\"model\":\"gpt-6.3-astra\"}}\n\n",
+            ));
+            yield Ok::<Bytes, String>(Bytes::from_static(
+                b"event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\",\"rate_limits\":{}}\n\n",
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            yield Ok::<Bytes, String>(Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Selected model is at capacity. Please try a different model.\",\"headers\":{\"retry-after\":\"320\"}}}\n\n",
+            ));
+        };
+        let preflight = super::preflight_codex_responses_stream_with_timeout_and_fallbacks(
+            CodexUpstreamResponse::EventStream {
+                headers: HeaderMap::new(),
+                stream: Box::pin(delayed_stream),
+            },
+            Some("gpt-6.3-astra"),
+            &[],
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+        match preflight {
+            ResponsesStreamPreflight::RetriableError(failure) => {
+                assert_eq!(failure.code, "server_is_overloaded");
+                assert_eq!(failure.retry_after_secs, Some(320));
+            }
+            _ => panic!("expected delayed server_is_overloaded after codex.rate_limits to be caught"),
+        }
+
+        // Concurrent cooldown protection: an older stream finishing AFTER a newer overload
+        // must NOT wipe out the newer cooldown; only a stream started AFTER the failure clears it.
+        let mut health = ProxyAccountHealth::default();
+        let now = 10_000;
+        let old_stream_seq = health.current_failure_seq();
+        health.record_failure("acc-race", "server_is_overloaded", Some(320), now);
+        health.record_success_since("acc-race", old_stream_seq);
+        assert!(
+            health.active_cooldown_until("acc-race", now + 5).is_some(),
+            "older in-flight stream must not clear a newer overload cooldown"
+        );
+        let new_stream_seq = health.current_failure_seq();
+        health.record_success_since("acc-race", new_stream_seq);
+        assert!(
+            health.active_cooldown_until("acc-race", now + 5).is_none(),
+            "stream started after the failure should clear cooldown upon completion"
+        );
     }
 }

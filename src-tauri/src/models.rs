@@ -966,6 +966,14 @@ pub(crate) struct ModelFingerprintProbe {
     pub(crate) score: Option<f64>,
     pub(crate) runner_up_model: Option<String>,
     pub(crate) runner_up_score: Option<f64>,
+    #[serde(default)]
+    pub(crate) margin: Option<f64>,
+    #[serde(default)]
+    pub(crate) upstream_response_model: Option<String>,
+    #[serde(default)]
+    pub(crate) hard_mismatch: bool,
+    #[serde(default)]
+    pub(crate) mixed_routing: bool,
     pub(crate) valid_samples: usize,
     pub(crate) total_samples: usize,
     pub(crate) ttft_ms: Option<u64>,
@@ -1038,6 +1046,20 @@ pub(crate) struct FingerprintProbeModelOption {
     pub(crate) id: String,
     pub(crate) display_name: String,
     pub(crate) in_detector_bank: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FingerprintBankStatus {
+    pub(crate) built_at: String,
+    pub(crate) model_count: usize,
+    pub(crate) gpt_model_count: usize,
+    pub(crate) source: String,
+    pub(crate) detector_sha256: String,
+    pub(crate) last_checked_at: Option<i64>,
+    pub(crate) last_updated_at: Option<i64>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) updated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

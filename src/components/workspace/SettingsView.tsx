@@ -31,6 +31,9 @@ export function SettingsView({
       onOpenExternalUrl={(url) => void c.openExternalUrl(url)}
       settings={c.settings}
       fingerprintProbeModelOptions={c.fingerprintProbeModelOptions}
+      fingerprintBankStatus={c.fingerprintBankStatus}
+      refreshingFingerprintBank={c.refreshingFingerprintBank}
+      onRefreshFingerprintBank={() => void c.onRefreshFingerprintBank()}
       codexProxyBound={c.codexProxyMode}
       accounts={c.accounts}
       installedEditorApps={c.installedEditorApps}

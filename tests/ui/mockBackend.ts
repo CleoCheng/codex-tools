@@ -145,6 +145,21 @@ export function installPreviewBackend() {
           { id: "gpt-4o", displayName: "gpt-4o", inDetectorBank: true },
         ];
       if (
+        command === "get_fingerprint_bank_status" ||
+        command === "refresh_fingerprint_bank"
+      )
+        return {
+          builtAt: "2026-12-14T11:57:33.071Z",
+          modelCount: 83,
+          gptModelCount: 14,
+          source: "bundled",
+          detectorSha256: "37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7",
+          lastCheckedAt: now,
+          lastUpdatedAt: null,
+          lastError: null,
+          updated: false,
+        };
+      if (
         [
           "list_api_proxy_keys",
           "get_api_proxy_key_usage_logs",

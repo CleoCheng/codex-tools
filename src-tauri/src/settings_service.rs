@@ -38,6 +38,7 @@ pub(crate) async fn get_app_settings_internal(
         normalize_fingerprint_probe_models(store.settings.fingerprint_probe_models.clone());
     let fallback_models =
         normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models.clone());
+    crate::fingerprint::sync_runtime_fallback_models(&fallback_models);
     if warmup_ids != store.settings.auto_account_warmup_account_ids
         || probe_models != store.settings.fingerprint_probe_models
         || fallback_models != store.settings.fingerprint_fallback_models
@@ -213,12 +214,16 @@ pub(crate) async fn update_app_settings_internal(
         if let Some(value) = patch.auto_silent_update {
             store.settings.auto_silent_update = value;
         }
+        let mut fallback_accounts_changed = false;
         if let Some(value) = patch.fingerprint_probe_models {
             store.settings.fingerprint_probe_models = normalize_fingerprint_probe_models(value);
         }
         if let Some(value) = patch.fingerprint_fallback_models {
             store.settings.fingerprint_fallback_models =
                 normalize_fingerprint_fallback_models(value);
+            fallback_accounts_changed =
+                !crate::fingerprint::reconcile_fingerprints_with_fallback_models(&mut store)
+                    .is_empty();
         }
         if let Some(value) = patch.account_fingerprints {
             store.settings.account_fingerprints = value;
@@ -226,8 +231,10 @@ pub(crate) async fn update_app_settings_internal(
 
         let settings = store.settings.clone();
         save_store(app, &store)?;
-        settings
+        (settings, fallback_accounts_changed)
     };
+
+    let (settings, fallback_accounts_changed) = settings;
 
     if let Some(value) = launch_at_startup_to_apply {
         if let Err(error) = set_system_autostart(app, value) {
@@ -241,6 +248,9 @@ pub(crate) async fn update_app_settings_internal(
 
     if models_changed {
         crate::proxy_service::sync_bound_codex_catalog_internal(app, state).await?;
+    }
+    if fallback_accounts_changed {
+        let _ = crate::tray::refresh_usage_surfaces_snapshot(app);
     }
     Ok(settings)
 }
