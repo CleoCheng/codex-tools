@@ -943,6 +943,9 @@ mod tests {
                 auto_disabled_at: None,
                 recovery_attempts: 0,
                 next_recovery_at: None,
+                last_recovery_attempt_at: None,
+                disabled_window_reset_at: None,
+                last_reenabled_at: None,
             },
         );
         fingerprints.insert(
@@ -970,6 +973,9 @@ mod tests {
                 auto_disabled_at: None,
                 recovery_attempts: 0,
                 next_recovery_at: None,
+                last_recovery_attempt_at: None,
+                disabled_window_reset_at: None,
+                last_reenabled_at: None,
             },
         );
 

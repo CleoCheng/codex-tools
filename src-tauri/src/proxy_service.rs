@@ -134,6 +134,8 @@ use serde::Serialize;
 use serde_json::json;
 use serde_json::Map;
 use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -305,6 +307,8 @@ const ACCOUNT_COOLDOWN_MIN_SECS: i64 = 30;
 const ACCOUNT_COOLDOWN_MAX_SECS: i64 = 600;
 const ACCOUNT_COOLDOWN_BACKOFF_SECS: &[i64] = &[60, 180, 300, 600];
 const ACCOUNT_HEALTH_FAILURE_DECAY_SECS: i64 = 900;
+const MAX_TURN_STATE_OWNERS: usize = 512;
+const MAX_CONSECUTIVE_OVERLOADED_ACCOUNTS_PER_REQUEST: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AccountHealthEntry {
@@ -319,6 +323,37 @@ pub(crate) struct AccountHealthEntry {
 pub(crate) struct ProxyAccountHealth {
     entries: HashMap<String, AccountHealthEntry>,
     failure_seq: u64,
+    /// 记录上游签发的 `x-codex-turn-state` 归属哪个账号，禁止跨账号重放路由令牌。
+    turn_state_owners: HashMap<String, (String, i64)>,
+}
+
+/// 基于 `account_key + namespace + raw_value` 做确定性 UUID 派生：
+/// - 同一账号内保持稳定（保留 Prompt Cache 与多轮会话亲和）；
+/// - 不同账号之间 100% 独立，避免 OpenAI 通过 installation-id / window-id / session-id / thread-id / prompt_cache_key 将多号关联为号池。
+fn derive_account_scoped_uuid(account_key: &str, namespace: &str, raw_value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"codex-tools-account-scope-v1\0");
+    hasher.update(account_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(namespace.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(raw_value.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn turn_state_fingerprint(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 impl ProxyAccountHealth {
@@ -390,6 +425,38 @@ impl ProxyAccountHealth {
             })
             .map(|entry| entry.consecutive_failures)
             .unwrap_or(0)
+    }
+
+    pub(crate) fn record_turn_state_owner(&mut self, turn_state: &str, account_key: &str, now: i64) {
+        let trimmed = turn_state.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = turn_state_fingerprint(trimmed);
+        self.turn_state_owners
+            .insert(key, (account_key.to_string(), now));
+        if self.turn_state_owners.len() > MAX_TURN_STATE_OWNERS {
+            if let Some(oldest_key) = self
+                .turn_state_owners
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.turn_state_owners.remove(&oldest_key);
+            }
+        }
+    }
+
+    pub(crate) fn turn_state_matches_account(&self, turn_state: &str, account_key: &str) -> bool {
+        let trimmed = turn_state.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let key = turn_state_fingerprint(trimmed);
+        match self.turn_state_owners.get(&key) {
+            Some((owner, _)) => owner == account_key,
+            None => true,
+        }
     }
 }
 
@@ -476,6 +543,51 @@ pub(super) fn record_proxy_account_success_since(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.record_success_since(key, started_seq);
     }
+}
+
+fn record_proxy_turn_state_owner(
+    storage: &ProxyStorageContext,
+    headers: &HeaderMap,
+    account_key: &str,
+) {
+    let Some(turn_state) = headers
+        .get(CODEX_TURN_STATE_HEADER)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return;
+    };
+    let now = now_unix_seconds();
+    let mut guard = storage
+        .account_health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.record_turn_state_owner(turn_state, account_key, now);
+}
+
+fn proxy_turn_state_allowed_for_account(
+    storage: &ProxyStorageContext,
+    turn_state: &str,
+    account_key: &str,
+) -> bool {
+    let guard = storage
+        .account_health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.turn_state_matches_account(turn_state, account_key)
+}
+
+fn is_capacity_or_overload_sse_failure(failure: &SseFailureInfo) -> bool {
+    let code = failure.code.trim().to_ascii_lowercase();
+    if matches!(
+        code.as_str(),
+        "server_is_overloaded" | "overloaded" | "overloaded_error" | "model_at_capacity"
+    ) {
+        return true;
+    }
+    failure
+        .message
+        .as_deref()
+        .is_some_and(|msg| contains_capacity_or_overload_signal(&msg.to_ascii_lowercase()))
 }
 
 fn parse_retry_after_value_secs(value: &Value, is_ms: bool) -> Option<i64> {
@@ -5502,7 +5614,7 @@ const SSE_PREFLIGHT_MIN_ATTEMPT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(3_000);
 const SSE_PREFLIGHT_TOTAL_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(45_000);
-const MAX_SSE_PREFLIGHT_RETRIES: usize = 12;
+const MAX_SSE_PREFLIGHT_RETRIES: usize = 6;
 const MAX_DEGRADED_REPLAYS: usize = 2;
 
 enum ResponsesStreamPreflight {
@@ -5784,10 +5896,13 @@ async fn send_codex_request_over_candidates_with_exclusions(
     let mut attempt_errors = Vec::new();
     let mut retriable_failures = Vec::new();
     let mut sse_preflight_retries = 0usize;
+    let mut overloaded_accounts_in_request = 0usize;
+    let mut overloaded_circuit_tripped = false;
     let preflight_budget_deadline = tokio::time::Instant::now() + SSE_PREFLIGHT_TOTAL_BUDGET;
     let requested_model = payload.get("model").and_then(Value::as_str);
 
     'candidates: for (candidate_index, mut candidate) in candidates.iter().cloned().enumerate() {
+        let is_failover_attempt = candidate_index > 0 || !excluded_account_keys.is_empty();
         let mut did_refresh = false;
         let has_alternative_candidate = {
             let check_now = now_unix_seconds();
@@ -5810,7 +5925,12 @@ async fn send_codex_request_over_candidates_with_exclusions(
         loop {
             log_proxy_request_route_for_account(route, &candidate.account_key);
             let upstream = match forward_codex_request_with_candidate(
-                context, &candidate, headers, payload, endpoint,
+                context,
+                &candidate,
+                headers,
+                payload,
+                endpoint,
+                is_failover_attempt,
             )
             .await
             {
@@ -5895,6 +6015,19 @@ async fn send_codex_request_over_candidates_with_exclusions(
                                 ),
                             });
                             sse_preflight_retries += 1;
+                            if is_capacity_or_overload_sse_failure(&failure) {
+                                overloaded_accounts_in_request += 1;
+                                if overloaded_accounts_in_request
+                                    >= MAX_CONSECUTIVE_OVERLOADED_ACCOUNTS_PER_REQUEST
+                                {
+                                    overloaded_circuit_tripped = true;
+                                    log::warn!(
+                                        "API proxy overload circuit breaker tripped after {} overloaded accounts in one request; stopping cross-account fan-out",
+                                        overloaded_accounts_in_request
+                                    );
+                                    break 'candidates;
+                                }
+                            }
                             if sse_preflight_retries > MAX_SSE_PREFLIGHT_RETRIES {
                                 break 'candidates;
                             }
@@ -5905,6 +6038,13 @@ async fn send_codex_request_over_candidates_with_exclusions(
                     upstream
                 };
 
+                if matches!(&candidate.source_kind, AccountSourceKind::Chatgpt) {
+                    record_proxy_turn_state_owner(
+                        &context.storage,
+                        upstream.headers(),
+                        &candidate.account_key,
+                    );
+                }
                 record_api_proxy_call_success(context, proxy_key, route, payload).await;
                 if matches!(load_balance.mode, ApiProxyLoadBalanceMode::Sequential) {
                     bind_sequential_session_proxy_account(
@@ -6000,7 +6140,22 @@ async fn send_codex_request_over_candidates_with_exclusions(
                         retry_after,
                     );
                 }
+                let is_http_overloaded =
+                    contains_capacity_or_overload_signal(&extract_error_signals(&upstream_body).normalized);
                 retriable_failures.push(failure);
+                if is_http_overloaded {
+                    overloaded_accounts_in_request += 1;
+                    if overloaded_accounts_in_request
+                        >= MAX_CONSECUTIVE_OVERLOADED_ACCOUNTS_PER_REQUEST
+                    {
+                        overloaded_circuit_tripped = true;
+                        log::warn!(
+                            "API proxy HTTP overload circuit breaker tripped after {} overloaded accounts in one request; stopping cross-account fan-out",
+                            overloaded_accounts_in_request
+                        );
+                        break 'candidates;
+                    }
+                }
                 break;
             }
 
@@ -6011,6 +6166,17 @@ async fn send_codex_request_over_candidates_with_exclusions(
                 upstream_body,
             ));
         }
+    }
+
+    if overloaded_circuit_tripped {
+        let message = format!(
+            "连续 {overloaded_accounts_in_request} 个账号均提示当前模型满载（server_is_overloaded），已触发防风控熔断并停止继续轮询其余账号，请稍后重试或切换其他模型。"
+        );
+        update_proxy_error(context, Some(message.clone())).await;
+        return Err(json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &message,
+        ));
     }
 
     let merged_error = if !retriable_failures.is_empty() && attempt_errors.is_empty() {
@@ -6037,12 +6203,132 @@ async fn send_codex_request_over_candidates_with_exclusions(
     Err(json_error_response(StatusCode::BAD_GATEWAY, &merged_error))
 }
 
+struct ScopedCodexUpstreamHeaders {
+    session_id: String,
+    client_request_id: String,
+    turn_state: Option<String>,
+    context_headers: Vec<(&'static str, HeaderValue)>,
+}
+
+/// 为 ChatGPT 账号构建相互隔离的上下文请求头：
+/// - `session-id` / `x-codex-installation-id` / `x-codex-window-id` / `thread-id` / `x-codex-parent-thread-id`
+///   按账号做确定性 UUID 派生（同账号稳定、跨账号彻底不关联）；
+/// - `x-client-request-id` 每次候选尝试独立生成新 UUID；
+/// - `traceparent` / `tracestate` 不向 ChatGPT 上游透传；
+/// - `x-codex-turn-state` 仅在非切号重试且属于同一账号时保留，绝不跨账号重放路由令牌。
+fn build_scoped_codex_upstream_headers(
+    storage: &ProxyStorageContext,
+    candidate: &ProxyCandidate,
+    downstream_headers: &HeaderMap,
+    is_failover_attempt: bool,
+) -> ScopedCodexUpstreamHeaders {
+    let raw_session_id = downstream_headers
+        .get("session-id")
+        .or_else(|| downstream_headers.get("session_id"))
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let is_chatgpt = matches!(&candidate.source_kind, AccountSourceKind::Chatgpt);
+    let session_id = if is_chatgpt {
+        derive_account_scoped_uuid(&candidate.account_key, "session-id", &raw_session_id)
+    } else {
+        raw_session_id
+    };
+    let client_request_id = if is_chatgpt {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        downstream_headers
+            .get("x-client-request-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| session_id.clone())
+    };
+
+    let mut turn_state_out: Option<String> = None;
+    let mut context_headers = Vec::new();
+    for &name in CODEX_CONTEXT_REQUEST_HEADERS {
+        let Some(value) = downstream_headers.get(name) else {
+            continue;
+        };
+        if !is_chatgpt {
+            if name == CODEX_TURN_STATE_HEADER {
+                turn_state_out = value.to_str().ok().map(ToString::to_string);
+            }
+            context_headers.push((name, value.clone()));
+            continue;
+        }
+        match name {
+            "traceparent" | "tracestate" => {
+                // 剥离分布式追踪头，防止跨号重试或同设备请求被串联。
+            }
+            "x-client-request-id" => {
+                if let Ok(hv) = HeaderValue::from_str(&client_request_id) {
+                    context_headers.push((name, hv));
+                }
+            }
+            CODEX_TURN_STATE_HEADER => {
+                if !is_failover_attempt {
+                    if let Ok(raw) = value.to_str() {
+                        if proxy_turn_state_allowed_for_account(storage, raw, &candidate.account_key)
+                        {
+                            turn_state_out = Some(raw.to_string());
+                            context_headers.push((name, value.clone()));
+                        }
+                    }
+                }
+            }
+            "x-codex-installation-id"
+            | "x-codex-window-id"
+            | "thread-id"
+            | "x-codex-parent-thread-id" => {
+                if let Ok(raw) = value.to_str() {
+                    let derived =
+                        derive_account_scoped_uuid(&candidate.account_key, name, raw.trim());
+                    if let Ok(hv) = HeaderValue::from_str(&derived) {
+                        context_headers.push((name, hv));
+                    }
+                }
+            }
+            _ => {
+                context_headers.push((name, value.clone()));
+            }
+        }
+    }
+
+    ScopedCodexUpstreamHeaders {
+        session_id,
+        client_request_id,
+        turn_state: turn_state_out,
+        context_headers,
+    }
+}
+
+fn scope_payload_for_chatgpt_account(account_key: &str, payload: &mut Value) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    if let Some(raw_cache_key) = object
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+    {
+        let derived = derive_account_scoped_uuid(account_key, "prompt-cache-key", &raw_cache_key);
+        object.insert("prompt_cache_key".to_string(), Value::String(derived));
+    }
+}
+
 async fn forward_codex_request_with_candidate(
     context: &ProxyContext,
     candidate: &ProxyCandidate,
     headers: &HeaderMap,
     payload: &Value,
     endpoint: CodexUpstreamEndpoint,
+    is_failover_attempt: bool,
 ) -> Result<CodexUpstreamResponse, String> {
     let endpoint = endpoint.for_candidate(candidate);
     let upstream_url = candidate_upstream_url(context, candidate, endpoint)?;
@@ -6051,18 +6337,20 @@ async fn forward_codex_request_with_candidate(
     } else {
         payload_for_upstream(&payload_for_candidate(candidate, payload))
     };
+    if matches!(&candidate.source_kind, AccountSourceKind::Chatgpt) {
+        scope_payload_for_chatgpt_account(&candidate.account_key, &mut upstream_payload);
+    }
     if matches!(endpoint, CodexUpstreamEndpoint::Compact)
         && matches!(&candidate.source_kind, AccountSourceKind::Chatgpt)
     {
         upstream_payload = normalize_codex_compact_reasoning_effort(upstream_payload);
     }
-    let session_id = headers
-        .get("session-id")
-        .or_else(|| headers.get("session_id"))
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let scoped = build_scoped_codex_upstream_headers(
+        &context.storage,
+        candidate,
+        headers,
+        is_failover_attempt,
+    );
 
     let uses_responses_lite = payload_uses_responses_lite(&upstream_payload);
     let identity = client_identity::snapshot();
@@ -6075,9 +6363,8 @@ async fn forward_codex_request_with_candidate(
         return forward_codex_websocket_request_with_candidate(
             context,
             candidate,
-            headers,
+            &scoped,
             &upstream_payload,
-            &session_id,
             version,
             user_agent,
         )
@@ -6105,21 +6392,18 @@ async fn forward_codex_request_with_candidate(
         .header("Accept", accept)
         .header("Content-Type", "application/json")
         .header("User-Agent", user_agent)
-        // Codex 0.144 使用连字符形式；继续读取旧下划线输入，但只向上游发送正式 header。
-        .header("session-id", &session_id)
+        // Codex 0.144 使用连字符形式；继续读取旧下划线输入，但只向上游发送按账号隔离后的正式 header。
+        .header("session-id", &scoped.session_id)
         .header("Connection", "Keep-Alive");
     if uses_responses_lite {
         // Responses Lite 标记同时属于 /responses 与显式 /responses/compact 契约。
         request = request.header(RESPONSES_LITE_HEADER, "true");
     }
     if endpoint.is_image() {
-        request = request.header("x-codex-image-turn-id", &session_id);
+        request = request.header("x-codex-image-turn-id", &scoped.session_id);
     }
-    for name in CODEX_CONTEXT_REQUEST_HEADERS {
-        if let Some(value) = headers.get(*name) {
-            // 只放行 Codex 的 turn/trace 上下文，绝不透传下游 Authorization 或 hop-by-hop 头。
-            request = request.header(*name, value.clone());
-        }
+    for (name, value) in &scoped.context_headers {
+        request = request.header(*name, value.clone());
     }
 
     let request = if matches!(&candidate.source_kind, AccountSourceKind::Chatgpt) {
@@ -6150,9 +6434,8 @@ async fn forward_codex_request_with_candidate(
 async fn forward_codex_websocket_request_with_candidate(
     context: &ProxyContext,
     candidate: &ProxyCandidate,
-    downstream_headers: &HeaderMap,
+    scoped: &ScopedCodexUpstreamHeaders,
     payload: &Value,
-    session_id: &str,
     version: &str,
     user_agent: &str,
 ) -> Result<CodexUpstreamResponse, String> {
@@ -6175,29 +6458,29 @@ async fn forward_codex_websocket_request_with_candidate(
     )?;
     insert_header(request.headers_mut(), "Originator", "codex_cli_rs")?;
     insert_header(request.headers_mut(), "Version", version)?;
-    insert_header(request.headers_mut(), "session-id", session_id)?;
-    insert_header(request.headers_mut(), "x-client-request-id", session_id)?;
+    insert_header(request.headers_mut(), "session-id", &scoped.session_id)?;
+    insert_header(
+        request.headers_mut(),
+        "x-client-request-id",
+        &scoped.client_request_id,
+    )?;
     insert_header(
         request.headers_mut(),
         "OpenAI-Beta",
         RESPONSES_WEBSOCKETS_BETA,
     )?;
     insert_header(request.headers_mut(), "User-Agent", user_agent)?;
-    for name in CODEX_CONTEXT_REQUEST_HEADERS {
-        if let Some(value) = downstream_headers.get(*name) {
-            // WebSocket 握手保持与 HTTP 相同的窄上下文白名单。
-            request.headers_mut().insert(*name, value.clone());
-        }
+    for (name, value) in &scoped.context_headers {
+        request.headers_mut().insert(*name, value.clone());
     }
 
     let (mut websocket, response) = connect_codex_websocket(request, &websocket_url).await?;
 
-    let turn_state = downstream_headers
-        .get(CODEX_TURN_STATE_HEADER)
-        .and_then(|value| value.to_str().ok());
-    let request_text =
-        serde_json::to_string(&websocket_response_create_payload(payload, turn_state))
-            .map_err(|error| format!("序列化 Codex WebSocket 请求失败: {error}"))?;
+    let request_text = serde_json::to_string(&websocket_response_create_payload(
+        payload,
+        scoped.turn_state.as_deref(),
+    ))
+    .map_err(|error| format!("序列化 Codex WebSocket 请求失败: {error}"))?;
     websocket
         .send(Message::Text(request_text.into()))
         .await
@@ -6269,7 +6552,12 @@ async fn load_proxy_candidate_selection(
     let load_balance = ProxyLoadBalanceConfig::from_settings(&store.settings);
     let settings = store.settings.clone();
     #[cfg(feature = "desktop")]
-    crate::fingerprint::sync_runtime_fallback_models(&settings.fingerprint_fallback_models);
+    {
+        crate::fingerprint::sync_runtime_fallback_models(&settings.fingerprint_fallback_models);
+        crate::fingerprint::sync_runtime_conservative_pacing(
+            settings.fingerprint_conservative_pacing,
+        );
+    }
 
     let mut deduped: HashMap<String, ProxyCandidate> = HashMap::new();
     let mut accounts = store.accounts;
@@ -15090,7 +15378,7 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
             super::SSE_PREFLIGHT_POST_OPENING_TIMEOUT >= std::time::Duration::from_secs(15),
             "preflight opening window must cover 5-10s delayed server_is_overloaded rejections"
         );
-        assert!(super::MAX_SSE_PREFLIGHT_RETRIES >= 12);
+        assert_eq!(super::MAX_CONSECUTIVE_OVERLOADED_ACCOUNTS_PER_REQUEST, 3);
 
         // Non-5xx HTTP capacity rejection must still be classified as retriable for account failover.
         let capacity_400 = super::classify_retriable_failure(
@@ -15153,5 +15441,279 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
             health.active_cooldown_until("acc-race", now + 5).is_none(),
             "stream started after the failure should clear cooldown upon completion"
         );
+    }
+
+    #[test]
+    fn scoped_upstream_headers_and_payload_isolate_accounts_and_guard_turn_state() {
+        let (storage, data_dir) = temp_proxy_storage_context("scoped-headers");
+        let make_candidate = |key: &str| ProxyCandidate {
+            priority: 0,
+            id: key.to_string(),
+            label: key.to_string(),
+            source_kind: AccountSourceKind::Chatgpt,
+            account_key: key.to_string(),
+            account_id: format!("id-{key}"),
+            access_token: "tok".to_string(),
+            auth_json: json!({}),
+            api_base_url: None,
+            model_name: None,
+            variant_key: key.to_string(),
+            plan_type: Some("plus".to_string()),
+            usage: None,
+            auth_refresh_blocked: false,
+            auth_refresh_error: None,
+            updated_at: 1,
+        };
+        let acc_a = make_candidate("a@example.com|accA");
+        let acc_b = make_candidate("b@example.com|accB");
+
+        let mut downstream = HeaderMap::new();
+        downstream.insert("session-id", HeaderValue::from_static("sess-raw-1"));
+        downstream.insert(
+            "x-codex-installation-id",
+            HeaderValue::from_static("install-raw-1"),
+        );
+        downstream.insert("x-codex-window-id", HeaderValue::from_static("win-raw-1"));
+        downstream.insert("thread-id", HeaderValue::from_static("thread-raw-1"));
+        downstream.insert(
+            "x-codex-parent-thread-id",
+            HeaderValue::from_static("parent-raw-1"),
+        );
+        downstream.insert("x-client-request-id", HeaderValue::from_static("req-raw-1"));
+        downstream.insert(
+            "traceparent",
+            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        );
+        downstream.insert("tracestate", HeaderValue::from_static("foo=bar"));
+        downstream.insert(
+            super::CODEX_TURN_STATE_HEADER,
+            HeaderValue::from_static("turn-token-from-accA"),
+        );
+        downstream.insert(
+            "x-codex-beta-features",
+            HeaderValue::from_static("responses_lite"),
+        );
+
+        // Record that turn-token-from-accA belongs to acc_a.
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            super::CODEX_TURN_STATE_HEADER,
+            HeaderValue::from_static("turn-token-from-accA"),
+        );
+        super::record_proxy_turn_state_owner(&storage, &resp_headers, &acc_a.account_key);
+
+        let a1 = super::build_scoped_codex_upstream_headers(&storage, &acc_a, &downstream, false);
+        let a2 = super::build_scoped_codex_upstream_headers(&storage, &acc_a, &downstream, false);
+        let b1 = super::build_scoped_codex_upstream_headers(&storage, &acc_b, &downstream, false);
+        let a_failover =
+            super::build_scoped_codex_upstream_headers(&storage, &acc_a, &downstream, true);
+
+        let header_val = |scoped: &super::ScopedCodexUpstreamHeaders, name: &str| -> Option<String> {
+            scoped
+                .context_headers
+                .iter()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v.to_str().ok())
+                .map(ToString::to_string)
+        };
+
+        // Same account gets deterministic UUIDs (Prompt Cache & thread affinity preserved).
+        assert_eq!(a1.session_id, a2.session_id);
+        assert_ne!(a1.session_id, "sess-raw-1");
+        assert_eq!(
+            header_val(&a1, "x-codex-installation-id"),
+            header_val(&a2, "x-codex-installation-id")
+        );
+        // Different accounts get completely distinct UUIDs.
+        assert_ne!(a1.session_id, b1.session_id);
+        assert_ne!(
+            header_val(&a1, "x-codex-installation-id"),
+            header_val(&b1, "x-codex-installation-id")
+        );
+        assert_ne!(
+            header_val(&a1, "x-codex-window-id"),
+            header_val(&b1, "x-codex-window-id")
+        );
+        assert_ne!(header_val(&a1, "thread-id"), header_val(&b1, "thread-id"));
+        assert_ne!(
+            header_val(&a1, "x-codex-parent-thread-id"),
+            header_val(&b1, "x-codex-parent-thread-id")
+        );
+
+        // Per-attempt x-client-request-id is fresh and never matches raw or another attempt.
+        assert_ne!(a1.client_request_id, "req-raw-1");
+        assert_ne!(a1.client_request_id, a2.client_request_id);
+        assert_ne!(a1.client_request_id, b1.client_request_id);
+
+        // traceparent and tracestate are stripped for ChatGPT candidates.
+        assert!(header_val(&a1, "traceparent").is_none());
+        assert!(header_val(&a1, "tracestate").is_none());
+        // Non-identifying feature header is preserved.
+        assert_eq!(
+            header_val(&a1, "x-codex-beta-features").as_deref(),
+            Some("responses_lite")
+        );
+
+        // Turn state is preserved ONLY for owner account on primary attempt, never cross-account or on failover.
+        assert_eq!(a1.turn_state.as_deref(), Some("turn-token-from-accA"));
+        assert_eq!(
+            header_val(&a1, super::CODEX_TURN_STATE_HEADER).as_deref(),
+            Some("turn-token-from-accA")
+        );
+        assert!(b1.turn_state.is_none());
+        assert!(header_val(&b1, super::CODEX_TURN_STATE_HEADER).is_none());
+        assert!(a_failover.turn_state.is_none());
+        assert!(header_val(&a_failover, super::CODEX_TURN_STATE_HEADER).is_none());
+
+        // prompt_cache_key is deterministically isolated per account.
+        let mut payload_a = json!({"prompt_cache_key": "cache-raw-1"});
+        let mut payload_b = json!({"prompt_cache_key": "cache-raw-1"});
+        super::scope_payload_for_chatgpt_account(&acc_a.account_key, &mut payload_a);
+        super::scope_payload_for_chatgpt_account(&acc_b.account_key, &mut payload_b);
+        assert_ne!(payload_a["prompt_cache_key"], json!("cache-raw-1"));
+        assert_ne!(payload_a["prompt_cache_key"], payload_b["prompt_cache_key"]);
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn overload_circuit_breaker_stops_fanout_after_three_overloaded_accounts() {
+        use axum::routing::post;
+
+        let seen_accounts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_for_handler = seen_accounts.clone();
+        let app = axum::Router::new().route(
+            "/responses",
+            post(move |headers: HeaderMap| {
+                let seen = seen_for_handler.clone();
+                async move {
+                    let account_id = headers
+                        .get("ChatGPT-Account-Id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap().push(account_id);
+                    let sse = concat!(
+                        "event: response.created\n",
+                        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r_ov\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\"}}\n\n",
+                        "event: error\n",
+                        "data: {\"type\":\"error\",\"sequence_number\":1,\"error\":{\"message\":\"Selected model is at capacity.\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"320\"}}}\n\n",
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream; charset=utf-8")
+                        .body(Body::from(sse))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let addr = listener.local_addr().expect("addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (storage, data_dir) = temp_proxy_storage_context("overload-breaker");
+        let make_chatgpt = |idx: usize| -> StoredAccount {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine as _;
+            let id = format!("acc-{idx}");
+            let jwt_header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+            let jwt_payload = URL_SAFE_NO_PAD.encode(
+                json!({
+                    "email": format!("{id}@example.com"),
+                    "sub": format!("sub-{id}"),
+                    "https://api.openai.com/auth": {
+                        "chatgpt_account_id": id,
+                        "chatgpt_plan_type": "plus"
+                    }
+                })
+                .to_string(),
+            );
+            let id_token = format!("{jwt_header}.{jwt_payload}.sig");
+            serde_json::from_value(json!({
+                "id": id,
+                "label": format!("{id}@example.com"),
+                "email": format!("{id}@example.com"),
+                "accountId": id,
+                "sourceKind": "chatgpt",
+                "planType": "plus",
+                "apiProxyEnabled": true,
+                "authJson": {
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "access_token": format!("token-{idx}"),
+                        "id_token": id_token,
+                        "account_id": format!("acc-{idx}")
+                    }
+                },
+                "usage": {
+                    "fetchedAt": now_unix_seconds(),
+                    "planType": "plus",
+                    "fiveHour": { "usedPercent": 1.0, "windowSeconds": 18000, "resetAt": now_unix_seconds() + 3600 },
+                    "oneWeek": { "usedPercent": idx as f64, "windowSeconds": 604800, "resetAt": now_unix_seconds() + 86400 }
+                },
+                "addedAt": 1,
+                "updatedAt": 1
+            }))
+            .unwrap()
+        };
+        let mut store = AccountsStore::default();
+        store.settings.api_proxy_load_balance_mode = ApiProxyLoadBalanceMode::Average;
+        store.accounts = (0..6).map(make_chatgpt).collect();
+        crate::store::save_store_to_path(&account_store_path_from_data_dir(&data_dir), &store)
+            .expect("save store");
+
+        let proxy_key = ApiProxyKey {
+            id: "k1".into(),
+            label: "default".into(),
+            key: "sk-test".into(),
+            enabled: true,
+            allowed_models: Vec::new(),
+            allowed_reasoning_efforts: Vec::new(),
+            allowed_service_tiers: Vec::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let context = ProxyContext {
+            storage: storage.clone(),
+            api_keys: Arc::new(RwLock::new(vec![proxy_key.clone()])),
+            upstream_base_url: format!("http://{addr}"),
+            client: reqwest::Client::builder().no_proxy().build().unwrap().into(),
+            shared: Arc::new(tokio::sync::Mutex::new(ApiProxyRuntimeSnapshot::default())),
+            request_body_limit_bytes: DEFAULT_PROXY_REQUEST_BODY_LIMIT_BYTES,
+        };
+        let payload = json!({
+            "model": "gpt-6.3-astra",
+            "instructions": "test",
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
+            "stream": true
+        });
+        let headers = HeaderMap::new();
+
+        let err_resp = send_codex_request_over_candidates(
+            &context,
+            &proxy_key,
+            "/v1/responses",
+            CodexUpstreamEndpoint::Responses,
+            &headers,
+            &payload,
+            None,
+        )
+        .await
+        .err()
+        .expect("should trip circuit breaker");
+        assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let recorded = seen_accounts.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            super::MAX_CONSECUTIVE_OVERLOADED_ACCOUNTS_PER_REQUEST,
+            "breaker must stop after 3 overloaded accounts instead of fanning out to all 6"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

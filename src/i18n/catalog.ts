@@ -564,6 +564,14 @@ export type MessageCatalog = {
     fingerprint: {
       modelsLabel: string;
       fallbackModelsLabel: string;
+      autoRecoveryLabel: string;
+      autoRecoveryDescription: string;
+      autoRecoveryCheckedText: string;
+      autoRecoveryUncheckedText: string;
+      conservativePacingLabel: string;
+      conservativePacingDescription: string;
+      conservativePacingCheckedText: string;
+      conservativePacingUncheckedText: string;
       bankLabel: string;
       bankDescription: string;
       bankRefreshAction: string;

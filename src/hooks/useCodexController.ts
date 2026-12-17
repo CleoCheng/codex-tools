@@ -131,6 +131,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   remoteServers: [],
   fingerprintProbeModels: [...DEFAULT_FINGERPRINT_PROBE_MODELS],
   fingerprintFallbackModels: [],
+  fingerprintAutoRecoveryEnabled: true,
+  fingerprintConservativePacing: true,
   accountFingerprints: {},
   locale: DEFAULT_LOCALE,
   skippedUpdateVersion: null,

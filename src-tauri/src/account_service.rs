@@ -92,6 +92,10 @@ const PENDING_AUTH_OPERATION_MESSAGE: &str = "已有账号授权流程正在进�
 // 账号刷新主要等待外部 HTTP 响应，因此按 CPU 给 2 倍并发；同时用可用内存做下限保护。
 const REFRESH_USAGE_WORKERS_PER_CPU: usize = 2;
 const REFRESH_USAGE_MAX_WORKERS: usize = 8;
+// 后台周期刷额度时严格限流为 2 并发并错峰休眠，避免单 IP 下多号同时齐射 /wham/usage。
+const BACKGROUND_REFRESH_USAGE_MAX_WORKERS: usize = 2;
+const BACKGROUND_REFRESH_STAGGER_MIN_MS: u64 = 300;
+const BACKGROUND_REFRESH_STAGGER_SPAN_MS: u64 = 450;
 const REFRESH_USAGE_MEMORY_PER_WORKER_MIB: u64 = 256;
 const USAGE_REFRESH_REUSE_WINDOW: Duration = Duration::from_secs(25);
 const PERIODIC_FRESHNESS_PERSIST_INTERVAL_SECS: i64 = 5 * 60;
@@ -577,8 +581,14 @@ pub(crate) async fn refresh_all_usage_internal(
         return list_accounts_internal(app, state).await;
     }
 
-    let outcomes =
-        refresh_usage_targets_with_workers(app, state, refresh_targets, force_auth_refresh).await?;
+    let outcomes = refresh_usage_targets_with_workers(
+        app,
+        state,
+        refresh_targets,
+        force_auth_refresh,
+        defer_freshness_only_persistence,
+    )
+    .await?;
 
     let store = {
         let _auth_guard = state.auth_operation_lock.lock().await;
@@ -909,12 +919,24 @@ async fn refresh_usage_targets_with_workers(
     state: &AppState,
     refresh_targets: Vec<RefreshTarget>,
     force_auth_refresh: bool,
+    is_background: bool,
 ) -> Result<HashMap<String, RefreshOutcome>, String> {
-    let worker_count = refresh_usage_worker_count(refresh_targets.len());
+    let mut worker_count = refresh_usage_worker_count(refresh_targets.len());
+    if is_background {
+        worker_count = worker_count.min(BACKGROUND_REFRESH_USAGE_MAX_WORKERS).max(1);
+    }
     let client = create_usage_http_client()?;
     let client = &client;
-    let outcomes = stream::iter(refresh_targets)
-        .map(|target| async move {
+    let outcomes = stream::iter(refresh_targets.into_iter().enumerate())
+        .map(|(index, target)| async move {
+            if is_background && index > 0 {
+                let jitter = (uuid::Uuid::new_v4().as_bytes()[0] as u64)
+                    % (BACKGROUND_REFRESH_STAGGER_SPAN_MS + 1);
+                tokio::time::sleep(Duration::from_millis(
+                    BACKGROUND_REFRESH_STAGGER_MIN_MS + jitter,
+                ))
+                .await;
+            }
             let account_key = target.account_key.clone();
             let outcome =
                 refresh_usage_for_target(app, state, &target, force_auth_refresh, client).await;

@@ -524,6 +524,8 @@ export type AppSettings = {
   remoteServers: RemoteServerConfig[];
   fingerprintProbeModels: string[];
   fingerprintFallbackModels: string[];
+  fingerprintAutoRecoveryEnabled: boolean;
+  fingerprintConservativePacing: boolean;
   accountFingerprints: Record<string, AccountFingerprintSummary>;
   locale: AppLocale;
   skippedUpdateVersion: string | null;
@@ -576,6 +578,9 @@ export type AccountFingerprintSummary = {
   autoDisabledAt?: number | null;
   recoveryAttempts?: number;
   nextRecoveryAt?: number | null;
+  lastRecoveryAttemptAt?: number | null;
+  disabledWindowResetAt?: number | null;
+  lastReenabledAt?: number | null;
 };
 
 export type FingerprintProbeModelOption = {

@@ -699,6 +699,14 @@ pub(crate) fn default_fingerprint_probe_models() -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn default_fingerprint_auto_recovery_enabled() -> bool {
+    true
+}
+
+pub(crate) fn default_fingerprint_conservative_pacing() -> bool {
+    true
+}
+
 pub(crate) fn normalize_fingerprint_probe_models(models: Vec<String>) -> Vec<String> {
     let mut normalized = Vec::new();
     for raw in models {
@@ -841,6 +849,10 @@ pub(crate) struct AppSettings {
     pub(crate) fingerprint_probe_models: Vec<String>,
     #[serde(default)]
     pub(crate) fingerprint_fallback_models: Vec<String>,
+    #[serde(default = "default_fingerprint_auto_recovery_enabled")]
+    pub(crate) fingerprint_auto_recovery_enabled: bool,
+    #[serde(default = "default_fingerprint_conservative_pacing")]
+    pub(crate) fingerprint_conservative_pacing: bool,
     #[serde(default)]
     pub(crate) account_fingerprints: HashMap<String, AccountFingerprintSummary>,
 }
@@ -895,6 +907,8 @@ impl Default for AppSettings {
             auto_silent_update: default_auto_silent_update(),
             fingerprint_probe_models: default_fingerprint_probe_models(),
             fingerprint_fallback_models: Vec::new(),
+            fingerprint_auto_recovery_enabled: default_fingerprint_auto_recovery_enabled(),
+            fingerprint_conservative_pacing: default_fingerprint_conservative_pacing(),
             account_fingerprints: HashMap::new(),
         }
     }
@@ -945,6 +959,8 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) auto_silent_update: Option<bool>,
     pub(crate) fingerprint_probe_models: Option<Vec<String>>,
     pub(crate) fingerprint_fallback_models: Option<Vec<String>>,
+    pub(crate) fingerprint_auto_recovery_enabled: Option<bool>,
+    pub(crate) fingerprint_conservative_pacing: Option<bool>,
     pub(crate) account_fingerprints: Option<HashMap<String, AccountFingerprintSummary>>,
 }
 
@@ -1014,6 +1030,12 @@ pub(crate) struct AccountFingerprintSummary {
     pub(crate) recovery_attempts: u32,
     #[serde(default)]
     pub(crate) next_recovery_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) last_recovery_attempt_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) disabled_window_reset_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) last_reenabled_at: Option<i64>,
 }
 
 impl AccountFingerprintSummary {

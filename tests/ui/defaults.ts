@@ -40,6 +40,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   remoteServers: [],
   fingerprintProbeModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
   fingerprintFallbackModels: [],
+  fingerprintAutoRecoveryEnabled: true,
+  fingerprintConservativePacing: true,
   accountFingerprints: {},
   locale: "zh-CN",
   skippedUpdateVersion: null,

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -96,6 +97,11 @@ const MIXED_SAMPLE_MIN_MARGIN: f64 = 1.0;
 const MIXED_SAMPLE_LOW_TIER_MIN_SCORE: f64 = 2.5;
 const MIXED_SAMPLE_LOW_TIER_MIN_MARGIN: f64 = 0.8;
 const PROBE_ACCOUNT_CONCURRENCY: usize = 4;
+const PROBE_ACCOUNT_CONCURRENCY_CONSERVATIVE: usize = 1;
+const PROBE_BATCH_STAGGER_MIN_MS: u64 = 3_000;
+const PROBE_BATCH_STAGGER_SPAN_MS: u64 = 2_000;
+const PROBE_SAMPLE_STAGGER_MIN_MS: u64 = 1_000;
+const PROBE_SAMPLE_STAGGER_SPAN_MS: u64 = 1_000;
 const PROBE_ATTEMPT_TIMEOUT_SECS: u64 = 150;
 const PROBE_MAX_ATTEMPTS: usize = 3;
 const MAX_PROBE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -113,9 +119,18 @@ const SENTINEL_MIN_CACHED_CALL_OUTPUT_TOKENS: i64 = 120;
 const SENTINEL_LOW_REASONING_THRESHOLD: i64 = 16;
 const SENTINEL_HEALTHY_REASONING_THRESHOLD: i64 = 64;
 const SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL: usize = 24;
+const SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL_CONSERVATIVE: usize = 48;
 const SENTINEL_AUDIT_COOLDOWN_SECS: i64 = 60 * 60;
+const SENTINEL_AUDIT_COOLDOWN_CONSERVATIVE_SECS: i64 = 2 * 60 * 60;
 
 const RECOVERY_BACKOFF_SECS: [i64; 5] = [60 * 60, 2 * 60 * 60, 4 * 60 * 60, 8 * 60 * 60, 12 * 60 * 60];
+const RECOVERY_BACKOFF_CONSERVATIVE_SECS: [i64; 5] =
+    [2 * 60 * 60, 4 * 60 * 60, 8 * 60 * 60, 12 * 60 * 60, 24 * 60 * 60];
+const RECOVERY_JITTER_MAX_SECS: i64 = 15 * 60;
+const RECOVERY_GLOBAL_SPACING_STANDARD_SECS: i64 = 2 * 60;
+const RECOVERY_GLOBAL_SPACING_CONSERVATIVE_SECS: i64 = 10 * 60;
+const RECOVERY_IDLE_WINDOW_MIN_INTERVAL_SECS: i64 = 6 * 60 * 60;
+const RECOVERY_RELAPSE_WINDOW_SECS: i64 = 3 * 60 * 60;
 const RECOVERY_MIN_INTERVAL_SECS: i64 = 15 * 60;
 const RECOVERY_TRANSIENT_RETRY_SECS: i64 = 30 * 60;
 const RECOVERY_WINDOW_RESET_LEAD_SECS: i64 = 60;
@@ -561,6 +576,16 @@ static ACTIVE_DETECTOR: OnceLock<RwLock<Result<Arc<LoadedDetector>, String>>> = 
 static BANK_SYNC_STATE: OnceLock<StdMutex<BankSyncState>> = OnceLock::new();
 static BANK_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static FALLBACK_MODELS_CACHE: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
+static CONSERVATIVE_PACING_CACHE: AtomicBool = AtomicBool::new(true);
+static LAST_RECOVERY_PROBE_FINISHED_AT: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn sync_runtime_conservative_pacing(enabled: bool) {
+    CONSERVATIVE_PACING_CACHE.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn is_conservative_pacing_enabled() -> bool {
+    CONSERVATIVE_PACING_CACHE.load(Ordering::SeqCst)
+}
 
 fn bank_sync_state() -> &'static StdMutex<BankSyncState> {
     BANK_SYNC_STATE.get_or_init(|| StdMutex::new(BankSyncState::default()))
@@ -2245,6 +2270,9 @@ fn merge_fingerprint_summary_with_mode(
             composed.auto_disabled_at = previous.auto_disabled_at;
             composed.recovery_attempts = previous.recovery_attempts;
             composed.next_recovery_at = previous.next_recovery_at;
+            composed.last_recovery_attempt_at = previous.last_recovery_attempt_at;
+            composed.disabled_window_reset_at = previous.disabled_window_reset_at;
+            composed.last_reenabled_at = previous.last_reenabled_at;
             return composed;
         }
         return AccountFingerprintSummary {
@@ -2263,6 +2291,13 @@ fn merge_fingerprint_summary_with_mode(
     composed.auto_disabled_at = next.auto_disabled_at;
     composed.recovery_attempts = next.recovery_attempts;
     composed.next_recovery_at = next.next_recovery_at;
+    composed.last_recovery_attempt_at = next
+        .last_recovery_attempt_at
+        .or(previous.last_recovery_attempt_at);
+    composed.disabled_window_reset_at = next
+        .disabled_window_reset_at
+        .or(previous.disabled_window_reset_at);
+    composed.last_reenabled_at = next.last_reenabled_at.or(previous.last_reenabled_at);
     composed
 }
 
@@ -2818,6 +2853,7 @@ async fn probe_single_model_for_account(
     progress_offset: usize,
     total_samples: usize,
     trigger: Option<&str>,
+    serialize_samples: bool,
 ) -> (ModelFingerprintProbe, Value, Option<String>) {
     let max_samples = PROBE_SAMPLE_COUNT + PROBE_EXTRA_SAMPLE_COUNT;
     let challenges = generate_challenges(max_samples);
@@ -2828,22 +2864,22 @@ async fn probe_single_model_for_account(
     let mut observed_response_model: Option<String> = None;
     let mut hard_mismatch_model: Option<String> = None;
 
-    // 前 2 个样本并发探测，首轮耗时减半（同时缩短非流式同步哨兵复检延迟）。
-    emit_progress(
-        app,
-        AccountFingerprintProgressEvent {
-            account_key: account_key.to_string(),
-            status: "probing".to_string(),
-            completed_samples: progress_offset,
-            total_samples,
-            message: Some(format!("{short_label} 并发采样 1-2/{PROBE_SAMPLE_COUNT}")),
-            summary: None,
-            api_proxy_enabled: None,
-            trigger: trigger.map(str::to_string),
-        },
-    );
-    let (res0, res1) = tokio::join!(
-        run_single_sample_with_invalid_retry(
+    let (res0, res1) = if serialize_samples {
+        // 防风控克制模式下逐条错峰采样，避免同账号瞬间并发发出两条高度相似的随机整数提示词。
+        emit_progress(
+            app,
+            AccountFingerprintProgressEvent {
+                account_key: account_key.to_string(),
+                status: "probing".to_string(),
+                completed_samples: progress_offset,
+                total_samples,
+                message: Some(format!("{short_label} 采样 1/{PROBE_SAMPLE_COUNT}")),
+                summary: None,
+                api_proxy_enabled: None,
+                trigger: trigger.map(str::to_string),
+            },
+        );
+        let r0 = run_single_sample_with_invalid_retry(
             app,
             state,
             account_key,
@@ -2851,8 +2887,51 @@ async fn probe_single_model_for_account(
             client,
             target_model,
             &challenges[0],
-        ),
-        run_single_sample_with_invalid_retry(
+        )
+        .await;
+        if let Ok(ref sample) = r0 {
+            auth_json = sample.auth_json.clone();
+            if sample.hard_mismatch {
+                if let Some(rm) = sample.response_model.as_deref() {
+                    return (
+                        hard_mismatch_model_probe(
+                            target_model,
+                            rm,
+                            fallback_models,
+                            1,
+                            sample.ttft_ms,
+                        ),
+                        auth_json,
+                        None,
+                    );
+                }
+            }
+        }
+        if let Err(ref err) = r0 {
+            if is_fatal_account_probe_error(err) {
+                return (
+                    error_model_probe(target_model, 0, 1, None, err.clone()),
+                    auth_json,
+                    Some(err.clone()),
+                );
+            }
+        }
+        let jitter = (Uuid::new_v4().as_bytes()[0] as u64) % (PROBE_SAMPLE_STAGGER_SPAN_MS + 1);
+        tokio::time::sleep(Duration::from_millis(PROBE_SAMPLE_STAGGER_MIN_MS + jitter)).await;
+        emit_progress(
+            app,
+            AccountFingerprintProgressEvent {
+                account_key: account_key.to_string(),
+                status: "probing".to_string(),
+                completed_samples: progress_offset + 1,
+                total_samples,
+                message: Some(format!("{short_label} 采样 2/{PROBE_SAMPLE_COUNT}")),
+                summary: None,
+                api_proxy_enabled: None,
+                trigger: trigger.map(str::to_string),
+            },
+        );
+        let r1 = run_single_sample_with_invalid_retry(
             app,
             state,
             account_key,
@@ -2860,8 +2939,45 @@ async fn probe_single_model_for_account(
             client,
             target_model,
             &challenges[1],
-        ),
-    );
+        )
+        .await;
+        (r0, r1)
+    } else {
+        // 单号交互式检测或同步哨兵复检：前 2 个样本并发探测，首轮耗时减半。
+        emit_progress(
+            app,
+            AccountFingerprintProgressEvent {
+                account_key: account_key.to_string(),
+                status: "probing".to_string(),
+                completed_samples: progress_offset,
+                total_samples,
+                message: Some(format!("{short_label} 并发采样 1-2/{PROBE_SAMPLE_COUNT}")),
+                summary: None,
+                api_proxy_enabled: None,
+                trigger: trigger.map(str::to_string),
+            },
+        );
+        tokio::join!(
+            run_single_sample_with_invalid_retry(
+                app,
+                state,
+                account_key,
+                auth_json.clone(),
+                client,
+                target_model,
+                &challenges[0],
+            ),
+            run_single_sample_with_invalid_retry(
+                app,
+                state,
+                account_key,
+                auth_json.clone(),
+                client,
+                target_model,
+                &challenges[1],
+            ),
+        )
+    };
 
     for (idx, res) in [(0usize, res0), (1usize, res1)] {
         match res {
@@ -3333,6 +3449,9 @@ fn compose_account_summary(probes: Vec<ModelFingerprintProbe>) -> AccountFingerp
         auto_disabled_at: None,
         recovery_attempts: 0,
         next_recovery_at: None,
+        last_recovery_attempt_at: None,
+        disabled_window_reset_at: None,
+        last_reenabled_at: None,
     }
 }
 
@@ -3344,6 +3463,29 @@ async fn probe_single_account(
     fallback_models: &[String],
     client: &reqwest::Client,
     trigger: Option<&str>,
+) -> (String, AccountFingerprintSummary) {
+    probe_single_account_with_pacing(
+        app,
+        state,
+        account,
+        target_models,
+        fallback_models,
+        client,
+        trigger,
+        false,
+    )
+    .await
+}
+
+async fn probe_single_account_with_pacing(
+    app: &AppHandle,
+    state: &AppState,
+    account: StoredAccount,
+    target_models: &[String],
+    fallback_models: &[String],
+    client: &reqwest::Client,
+    trigger: Option<&str>,
+    serialize_samples: bool,
 ) -> (String, AccountFingerprintSummary) {
     let account_key = account.account_key();
     let effective_models = if target_models.is_empty() {
@@ -3425,6 +3567,7 @@ async fn probe_single_account(
             completed_samples,
             completed_samples + PROBE_SAMPLE_COUNT * remaining_models,
             trigger,
+            serialize_samples,
         )
         .await;
         auth_json = updated_auth;
@@ -3478,6 +3621,9 @@ fn error_summary(
         auto_disabled_at: None,
         recovery_attempts: 0,
         next_recovery_at: None,
+        last_recovery_attempt_at: None,
+        disabled_window_reset_at: None,
+        last_reenabled_at: None,
     }
 }
 
@@ -3579,9 +3725,22 @@ fn window_reset_allows_early_recovery(
     )
 }
 
-fn compute_next_recovery_at(now: i64, attempts: u32, usage: Option<&UsageSnapshot>) -> i64 {
-    let idx = (attempts as usize).min(RECOVERY_BACKOFF_SECS.len() - 1);
-    let mut next_at = now.saturating_add(RECOVERY_BACKOFF_SECS[idx]);
+fn compute_next_recovery_at_with_pacing(
+    now: i64,
+    attempts: u32,
+    usage: Option<&UsageSnapshot>,
+    conservative: bool,
+    jitter_secs: i64,
+) -> i64 {
+    let table = if conservative {
+        &RECOVERY_BACKOFF_CONSERVATIVE_SECS
+    } else {
+        &RECOVERY_BACKOFF_SECS
+    };
+    let idx = (attempts as usize).min(table.len() - 1);
+    let mut next_at = now
+        .saturating_add(table[idx])
+        .saturating_add(jitter_secs.clamp(0, RECOVERY_JITTER_MAX_SECS));
     if let Some(defer_until) = quota_deferral_until(usage, now) {
         next_at = next_at.max(defer_until);
     } else if let Some(five_hour) = usage.and_then(|u| u.five_hour.as_ref()) {
@@ -3595,6 +3754,34 @@ fn compute_next_recovery_at(now: i64, attempts: u32, usage: Option<&UsageSnapsho
         }
     }
     next_at
+}
+
+fn compute_next_recovery_at(now: i64, attempts: u32, usage: Option<&UsageSnapshot>) -> i64 {
+    compute_next_recovery_at_with_pacing(now, attempts, usage, false, 0)
+}
+
+fn recovery_schedule_jitter_secs(conservative: bool) -> i64 {
+    if !conservative {
+        return 0;
+    }
+    let bytes = Uuid::new_v4();
+    let raw = u16::from_le_bytes([bytes.as_bytes()[0], bytes.as_bytes()[1]]) as i64;
+    raw % (RECOVERY_JITTER_MAX_SECS + 1)
+}
+
+fn capture_window_reset_at(usage: Option<&UsageSnapshot>) -> Option<i64> {
+    let usage = usage?;
+    usage
+        .five_hour
+        .as_ref()
+        .and_then(|w| w.reset_at)
+        .or_else(|| usage.one_week.as_ref().and_then(|w| w.reset_at))
+}
+
+fn is_idle_unactivated_five_hour_window(usage: Option<&UsageSnapshot>) -> bool {
+    usage
+        .and_then(|u| u.five_hour.as_ref())
+        .is_some_and(|w| w.used_percent.is_finite() && w.used_percent <= 0.5)
 }
 
 fn compute_transient_recovery_retry_at(
@@ -3633,10 +3820,11 @@ enum RecoveryEligibility {
     Due,
 }
 
-fn recovery_probe_due(
+fn recovery_probe_due_with_pacing(
     account: &StoredAccount,
     summary: &AccountFingerprintSummary,
     now: i64,
+    conservative: bool,
 ) -> RecoveryEligibility {
     if !matches!(account.source_kind, AccountSourceKind::Chatgpt)
         || account.api_proxy_enabled
@@ -3648,13 +3836,47 @@ fn recovery_probe_due(
     if let Some(defer_until) = quota_deferral_until(account.usage.as_ref(), now) {
         return RecoveryEligibility::DeferUntil(defer_until);
     }
-    if window_reset_allows_early_recovery(summary.checked_at, account.usage.as_ref(), now) {
-        return RecoveryEligibility::Due;
+    let last_attempt_at = summary
+        .last_recovery_attempt_at
+        .unwrap_or(summary.checked_at)
+        .max(summary.checked_at);
+
+    // 克制模式下：若 5h 窗口已重置归零（0% 沉睡状态），至少距上次尝试满 6 小时才唤醒，避免反复白激活 5h 窗口。
+    if conservative
+        && is_idle_unactivated_five_hour_window(account.usage.as_ref())
+        && now.saturating_sub(last_attempt_at) < RECOVERY_IDLE_WINDOW_MIN_INTERVAL_SECS
+    {
+        return RecoveryEligibility::Wait;
     }
+
     if summary.next_recovery_at.is_none_or(|ts| now >= ts) {
         return RecoveryEligibility::Due;
     }
+
+    // 若上一次探测因网络/临时错误失败，绝不允许窗口重置条件绕过 30 分钟错误退避（修复断网时每 60 秒狂刷探针 Bug）。
+    if summary.error.is_some() {
+        return RecoveryEligibility::Wait;
+    }
+
+    let crossed_disabled_reset = summary.disabled_window_reset_at.is_some_and(|reset_ts| {
+        now.saturating_sub(last_attempt_at) >= RECOVERY_MIN_INTERVAL_SECS
+            && last_attempt_at < reset_ts
+            && reset_ts.saturating_add(RECOVERY_WINDOW_RESET_LEAD_SECS) <= now
+    });
+    if crossed_disabled_reset
+        || window_reset_allows_early_recovery(last_attempt_at, account.usage.as_ref(), now)
+    {
+        return RecoveryEligibility::Due;
+    }
     RecoveryEligibility::Wait
+}
+
+fn recovery_probe_due(
+    account: &StoredAccount,
+    summary: &AccountFingerprintSummary,
+    now: i64,
+) -> RecoveryEligibility {
+    recovery_probe_due_with_pacing(account, summary, now, false)
 }
 
 fn clear_recovery_schedule(summary: &mut AccountFingerprintSummary) {
@@ -3662,6 +3884,7 @@ fn clear_recovery_schedule(summary: &mut AccountFingerprintSummary) {
     summary.auto_disabled_at = None;
     summary.recovery_attempts = 0;
     summary.next_recovery_at = None;
+    summary.disabled_window_reset_at = None;
 }
 
 /// 仅当本次探测中**所有非跳过模型均无报错、有效识别、且未触发阻塞降智/置信度不足**，
@@ -3731,7 +3954,9 @@ async fn persist_probe_outcome(
 
         let blocking_degraded = summary.has_blocking_degradation();
         let all_clean = can_reenable_from_probe(summary, &stored);
+        let conservative = store.settings.fingerprint_conservative_pacing;
         let now = summary.checked_at;
+        stored.last_recovery_attempt_at = Some(now);
         let resolved_enabled = if any_fresh_valid && blocking_degraded {
             for account in &mut store.accounts {
                 if account.account_key() == account_key {
@@ -3742,10 +3967,18 @@ async fn persist_probe_outcome(
             let was_auto_disabled = prev_summary
                 .as_ref()
                 .is_some_and(|prev| prev.auto_disabled_by_fingerprint);
+            let recent_relapse = !was_auto_disabled
+                && prev_summary
+                    .as_ref()
+                    .and_then(|prev| prev.last_reenabled_at)
+                    .is_some_and(|ts| now.saturating_sub(ts) < RECOVERY_RELAPSE_WINDOW_SECS);
             let next_attempts = if was_auto_disabled {
                 prev_summary
                     .as_ref()
                     .map_or(1, |prev| prev.recovery_attempts.saturating_add(1))
+            } else if recent_relapse {
+                // 刚恢复启用 3 小时内即复发降智：直接提高退避起点避免反复横跳。
+                2
             } else {
                 0
             };
@@ -3754,11 +3987,19 @@ async fn persist_probe_outcome(
                 .as_ref()
                 .and_then(|prev| prev.auto_disabled_at)
                 .or(Some(now));
+            stored.disabled_window_reset_at = capture_window_reset_at(representative_usage.as_ref())
+                .or_else(|| {
+                    prev_summary
+                        .as_ref()
+                        .and_then(|prev| prev.disabled_window_reset_at)
+                });
             stored.recovery_attempts = next_attempts;
-            stored.next_recovery_at = Some(compute_next_recovery_at(
+            stored.next_recovery_at = Some(compute_next_recovery_at_with_pacing(
                 now,
                 next_attempts,
                 representative_usage.as_ref(),
+                conservative,
+                recovery_schedule_jitter_secs(conservative),
             ));
             Some(false)
         } else if all_clean {
@@ -3774,6 +4015,9 @@ async fn persist_probe_outcome(
                 }
             }
             clear_recovery_schedule(&mut stored);
+            if was_auto_disabled {
+                stored.last_reenabled_at = Some(now);
+            }
             store
                 .accounts
                 .iter()
@@ -3783,15 +4027,18 @@ async fn persist_probe_outcome(
             if let Some(prev) = prev_summary.as_ref() {
                 stored.auto_disabled_by_fingerprint = prev.auto_disabled_by_fingerprint;
                 stored.auto_disabled_at = prev.auto_disabled_at;
+                stored.disabled_window_reset_at = prev.disabled_window_reset_at;
                 if prev.auto_disabled_by_fingerprint {
                     // 若恢复探测结果持续为 uncertain（非临时网络故障），纳入指数退避避免 30 分钟无限循环烧额度。
                     if summary.error.is_none() && (summary.uncertain || stored.uncertain) {
                         let next_attempts = prev.recovery_attempts.saturating_add(1);
                         stored.recovery_attempts = next_attempts;
-                        stored.next_recovery_at = Some(compute_next_recovery_at(
+                        stored.next_recovery_at = Some(compute_next_recovery_at_with_pacing(
                             now,
                             next_attempts,
                             representative_usage.as_ref(),
+                            conservative,
+                            recovery_schedule_jitter_secs(conservative),
                         ));
                     } else {
                         stored.recovery_attempts = prev.recovery_attempts;
@@ -3873,13 +4120,14 @@ pub(crate) async fn probe_account_fingerprints_internal(
 ) -> Result<ProbeAccountFingerprintsResult, String> {
     detector()?;
 
-    let (targets, configured_models, configured_fallback_models) = {
+    let (targets, configured_models, configured_fallback_models, conservative_pacing) = {
         let _guard = state.store_lock.lock().await;
         let store = load_store(app)?;
         (
             select_probe_targets(&store.accounts, account_ids.as_deref()),
             store.settings.fingerprint_probe_models,
             store.settings.fingerprint_fallback_models,
+            store.settings.fingerprint_conservative_pacing,
         )
     };
     if targets.is_empty() {
@@ -3888,6 +4136,7 @@ pub(crate) async fn probe_account_fingerprints_internal(
 
     let fallback_models = normalize_fingerprint_fallback_models(configured_fallback_models);
     sync_runtime_fallback_models(&fallback_models);
+    sync_runtime_conservative_pacing(conservative_pacing);
     let target_models = if let Some(explicit_models) = models {
         let filtered: Vec<String> = explicit_models
             .into_iter()
@@ -3909,12 +4158,26 @@ pub(crate) async fn probe_account_fingerprints_internal(
         .build()
         .map_err(|e| format!("创建指纹探测 HTTP 客户端失败: {e}"))?;
 
-    let mut tasks = stream::iter(targets.into_iter().map(|account| {
+    let is_batch = targets.len() > 1;
+    let concurrency = if conservative_pacing && is_batch {
+        PROBE_ACCOUNT_CONCURRENCY_CONSERVATIVE
+    } else {
+        PROBE_ACCOUNT_CONCURRENCY
+    };
+    let serialize_samples = conservative_pacing && is_batch;
+
+    let mut tasks = stream::iter(targets.into_iter().enumerate().map(|(index, account)| {
         let target_models = target_models.clone();
         let fallback_models = fallback_models.clone();
         let client = client.clone();
         async move {
-            probe_single_account(
+            if conservative_pacing && is_batch && index > 0 {
+                let jitter =
+                    (Uuid::new_v4().as_bytes()[0] as u64) % (PROBE_BATCH_STAGGER_SPAN_MS + 1);
+                tokio::time::sleep(Duration::from_millis(PROBE_BATCH_STAGGER_MIN_MS + jitter))
+                    .await;
+            }
+            probe_single_account_with_pacing(
                 app,
                 state,
                 account,
@@ -3922,11 +4185,12 @@ pub(crate) async fn probe_account_fingerprints_internal(
                 &fallback_models,
                 &client,
                 None,
+                serialize_samples,
             )
             .await
         }
     }))
-    .buffer_unordered(PROBE_ACCOUNT_CONCURRENCY);
+    .buffer_unordered(concurrency);
 
     while let Some((account_key, summary)) = tasks.next().await {
         let (final_enabled, stored_summary) =
@@ -4127,6 +4391,11 @@ impl SentinelTracker {
     }
 
     fn is_audit_cooling_down(&self, account_key: &str, now: i64) -> bool {
+        let audit_cooldown = if is_conservative_pacing_enabled() {
+            SENTINEL_AUDIT_COOLDOWN_CONSERVATIVE_SECS
+        } else {
+            SENTINEL_AUDIT_COOLDOWN_SECS
+        };
         self.is_in_flight(account_key)
             || self
                 .last_probed_at
@@ -4135,7 +4404,7 @@ impl SentinelTracker {
             || self
                 .last_audit_at
                 .get(account_key)
-                .is_some_and(|&ts| now.saturating_sub(ts) < SENTINEL_AUDIT_COOLDOWN_SECS)
+                .is_some_and(|&ts| now.saturating_sub(ts) < audit_cooldown)
     }
 
     fn is_temporarily_deprioritized(&self, account_key: &str, now: i64) -> bool {
@@ -4255,7 +4524,12 @@ impl SentinelTracker {
                     .copied()
                     .unwrap_or(0)
                     .saturating_add(1);
-                if next_healthy < SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL {
+                let audit_interval = if is_conservative_pacing_enabled() {
+                    SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL_CONSERVATIVE
+                } else {
+                    SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL
+                };
+                if next_healthy < audit_interval {
                     self.healthy_calls
                         .insert(obs.account_key.clone(), next_healthy);
                     return None;
@@ -4487,6 +4761,7 @@ async fn run_sentinel_probe_inner(
         let fallback_models =
             normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models);
         sync_runtime_fallback_models(&fallback_models);
+        sync_runtime_conservative_pacing(store.settings.fingerprint_conservative_pacing);
         let account = store.accounts.into_iter().find(|acc| {
             acc.account_key() == account_key
                 && matches!(acc.source_kind, AccountSourceKind::Chatgpt)
@@ -4594,9 +4869,23 @@ async fn run_due_recovery_probes_internal(
     detector()?;
     let now = now_unix_seconds();
 
-    let (due_targets, target_models, fallback_models) = {
+    let (due_targets, target_models, fallback_models, conservative_pacing) = {
         let _guard = state.store_lock.lock().await;
         let mut store = load_store(app)?;
+        let conservative_pacing = store.settings.fingerprint_conservative_pacing;
+        sync_runtime_conservative_pacing(conservative_pacing);
+        if !store.settings.fingerprint_auto_recovery_enabled {
+            return Ok(());
+        }
+        let global_spacing = if conservative_pacing {
+            RECOVERY_GLOBAL_SPACING_CONSERVATIVE_SECS
+        } else {
+            RECOVERY_GLOBAL_SPACING_STANDARD_SECS
+        };
+        let last_global = LAST_RECOVERY_PROBE_FINISHED_AT.load(Ordering::SeqCst);
+        if last_global > 0 && now.saturating_sub(last_global) < global_spacing {
+            return Ok(());
+        }
         let mut store_dirty = false;
         let mut due_candidates: Vec<(i64, StoredAccount)> = Vec::new();
         let target_models =
@@ -4641,7 +4930,7 @@ async fn run_due_recovery_probes_internal(
                 continue;
             };
 
-            match recovery_probe_due(&rep, &summary, now) {
+            match recovery_probe_due_with_pacing(&rep, &summary, now, conservative_pacing) {
                 RecoveryEligibility::Due => {
                     let sort_ts = summary.next_recovery_at.unwrap_or(summary.checked_at);
                     due_candidates.push((sort_ts, rep));
@@ -4673,6 +4962,7 @@ async fn run_due_recovery_probes_internal(
                 .collect::<Vec<_>>(),
             target_models,
             fallback_models,
+            conservative_pacing,
         )
     };
 
@@ -4714,7 +5004,7 @@ async fn run_due_recovery_probes_internal(
             "FINGERPRINT_RECOVERY action=start account={}",
             account_key
         );
-        let (_, summary) = probe_single_account(
+        let (_, summary) = probe_single_account_with_pacing(
             app,
             state,
             account,
@@ -4722,8 +5012,10 @@ async fn run_due_recovery_probes_internal(
             &fallback_models,
             &client,
             Some("recovery"),
+            conservative_pacing,
         )
         .await;
+        LAST_RECOVERY_PROBE_FINISHED_AT.store(now_unix_seconds(), Ordering::SeqCst);
         let persist_res = persist_probe_outcome(app, state, &account_key, &summary, false).await;
         let probe_clean = summary.error.is_none();
         let confirmed_degraded = probe_clean && summary.has_blocking_degradation();
@@ -4972,6 +5264,9 @@ mod tests {
             auto_disabled_at: None,
             recovery_attempts: 0,
             next_recovery_at: None,
+            last_recovery_attempt_at: None,
+            disabled_window_reset_at: None,
+            last_reenabled_at: None,
         };
         let next_err = error_summary(
             &["gpt-6.2-sol".to_string(), "gpt-6.2-astra".to_string()],
@@ -5455,8 +5750,13 @@ mod tests {
         );
         assert!(tracker.is_temporarily_deprioritized("acc-mismatch", 205));
 
-        // Periodic audit triggers after SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL healthy heavy calls, without deprioritizing.
-        for i in 0..(SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL - 1) {
+        // Periodic audit triggers after audit interval healthy heavy calls, without deprioritizing.
+        let audit_interval = if is_conservative_pacing_enabled() {
+            SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL_CONSERVATIVE
+        } else {
+            SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL
+        };
+        for i in 0..(audit_interval - 1) {
             assert_eq!(
                 tracker.record_observation(
                     &make_obs("acc-audit", "gpt-6.2-sol", Some("gpt-6.2-sol"), Some("ultra"), Some(240)),
@@ -5468,7 +5768,7 @@ mod tests {
         assert_eq!(
             tracker.record_observation(
                 &make_obs("acc-audit", "gpt-6.2-sol", Some("gpt-6.2-sol"), Some("max"), Some(240)),
-                340
+                360
             ),
             Some("acc-audit".to_string())
         );
@@ -5575,6 +5875,9 @@ mod tests {
             auto_disabled_at: Some(10_000),
             recovery_attempts: 0,
             next_recovery_at: Some(compute_next_recovery_at(10_000, 0, None)),
+            last_recovery_attempt_at: Some(10_000),
+            disabled_window_reset_at: None,
+            last_reenabled_at: None,
         };
 
         assert_eq!(summary.next_recovery_at, Some(10_000 + 3600));
@@ -6080,5 +6383,127 @@ mod tests {
             .is_none());
         assert_eq!(rx.try_recv().unwrap(), true);
         assert!(tracker.is_temporarily_deprioritized(effort_key, t2 + 10));
+    }
+
+    #[test]
+    fn recovery_storm_fix_idle_window_protection_and_disabled_reset_tracking_work() {
+        let mut account = StoredAccount {
+            id: "a-storm".to_string(),
+            label: "storm".to_string(),
+            source_kind: AccountSourceKind::Chatgpt,
+            principal_id: Some("storm@example.com".to_string()),
+            email: Some("storm@example.com".to_string()),
+            account_id: "acc-storm".to_string(),
+            plan_type: Some("plus".to_string()),
+            auth_json: json!({}),
+            api_base_url: None,
+            api_key: None,
+            model_name: None,
+            balance_text: None,
+            profile_auth_path: None,
+            profile_config_path: None,
+            profile_auth_ready: true,
+            profile_config_ready: true,
+            profile_integrity_error: None,
+            profile_last_validated_at: None,
+            profile_last_validation_error: None,
+            added_at: 100,
+            updated_at: 100,
+            usage: Some(UsageSnapshot {
+                fetched_at: 20_000,
+                plan_type: Some("plus".to_string()),
+                five_hour: Some(UsageWindow {
+                    used_percent: 5.0,
+                    window_seconds: 18_000,
+                    reset_at: Some(15_000 + 18_000),
+                }),
+                one_week: None,
+                credits: None,
+                reset_credits: None,
+            }),
+            usage_error: None,
+            auth_refresh_blocked: false,
+            auth_refresh_error: None,
+            api_proxy_enabled: false,
+        };
+
+        // 1) Transient network error preserved old checked_at=10_000 (before window_started_at=15_000),
+        //    but last_recovery_attempt_at=20_000 and next_recovery_at=21_800 (+30m) with error=Some(...).
+        //    It MUST Wait and NOT re-trigger 60s later!
+        let mut summary = AccountFingerprintSummary {
+            degraded: true,
+            uncertain: false,
+            fallback_matched: false,
+            target_model: "gpt-6.3-astra".to_string(),
+            detected_model: "gpt-5.6-luna".to_string(),
+            detected_model_id: "gpt-5.6-luna".to_string(),
+            confidence: Some(0.99),
+            score: Some(4.5),
+            runner_up_model: None,
+            runner_up_score: None,
+            valid_samples: 2,
+            total_samples: 2,
+            ttft_ms: Some(1200),
+            checked_at: 10_000,
+            error: Some("tcp connect error".to_string()),
+            probes: Vec::new(),
+            sol: None,
+            astra: None,
+            auto_disabled_by_fingerprint: true,
+            auto_disabled_at: Some(10_000),
+            recovery_attempts: 1,
+            next_recovery_at: Some(21_800),
+            last_recovery_attempt_at: Some(20_000),
+            disabled_window_reset_at: Some(14_000),
+            last_reenabled_at: None,
+        };
+        assert_eq!(
+            recovery_probe_due_with_pacing(&account, &summary, 20_060, false),
+            RecoveryEligibility::Wait
+        );
+        assert_eq!(
+            recovery_probe_due_with_pacing(&account, &summary, 20_060, true),
+            RecoveryEligibility::Wait
+        );
+
+        // 2) Stored disabled_window_reset_at unlocks early recovery when usage API returns reset_at=None
+        //    (and no transient error is active).
+        summary.error = None;
+        summary.last_recovery_attempt_at = Some(10_000);
+        summary.next_recovery_at = Some(50_000);
+        account.usage.as_mut().unwrap().five_hour = Some(UsageWindow {
+            used_percent: 3.0,
+            window_seconds: 18_000,
+            reset_at: None,
+        });
+        assert_eq!(
+            recovery_probe_due_with_pacing(&account, &summary, 14_100, false),
+            RecoveryEligibility::Due
+        );
+
+        // 3) Conservative pacing uses 2h -> 4h -> 8h -> 12h -> 24h backoff and avoids waking up
+        //    an idle 0% 5h window until 6 hours have elapsed.
+        assert_eq!(
+            compute_next_recovery_at_with_pacing(10_000, 0, None, true, 0),
+            10_000 + 2 * 3600
+        );
+        assert_eq!(
+            compute_next_recovery_at_with_pacing(10_000, 4, None, true, 0),
+            10_000 + 24 * 3600
+        );
+        account.usage.as_mut().unwrap().five_hour = Some(UsageWindow {
+            used_percent: 0.0,
+            window_seconds: 18_000,
+            reset_at: None,
+        });
+        summary.next_recovery_at = Some(10_000 + 2 * 3600);
+        assert_eq!(
+            recovery_probe_due_with_pacing(&account, &summary, 10_000 + 3 * 3600, true),
+            RecoveryEligibility::Wait
+        );
+        assert_eq!(
+            recovery_probe_due_with_pacing(&account, &summary, 10_000 + 6 * 3600, true),
+            RecoveryEligibility::Due
+        );
     }
 }

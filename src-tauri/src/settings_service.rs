@@ -39,6 +39,9 @@ pub(crate) async fn get_app_settings_internal(
     let fallback_models =
         normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models.clone());
     crate::fingerprint::sync_runtime_fallback_models(&fallback_models);
+    crate::fingerprint::sync_runtime_conservative_pacing(
+        store.settings.fingerprint_conservative_pacing,
+    );
     if warmup_ids != store.settings.auto_account_warmup_account_ids
         || probe_models != store.settings.fingerprint_probe_models
         || fallback_models != store.settings.fingerprint_fallback_models
@@ -224,6 +227,13 @@ pub(crate) async fn update_app_settings_internal(
             fallback_accounts_changed =
                 !crate::fingerprint::reconcile_fingerprints_with_fallback_models(&mut store)
                     .is_empty();
+        }
+        if let Some(value) = patch.fingerprint_auto_recovery_enabled {
+            store.settings.fingerprint_auto_recovery_enabled = value;
+        }
+        if let Some(value) = patch.fingerprint_conservative_pacing {
+            store.settings.fingerprint_conservative_pacing = value;
+            crate::fingerprint::sync_runtime_conservative_pacing(value);
         }
         if let Some(value) = patch.account_fingerprints {
             store.settings.account_fingerprints = value;

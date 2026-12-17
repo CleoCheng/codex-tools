@@ -1,3 +1,4 @@
+import { SwitchField } from "../SwitchField";
 import { FingerprintModelPicker } from "./FingerprintModelPicker";
 import type { SettingsWorkspace } from "./useSettingsWorkspace";
 
@@ -88,6 +89,28 @@ export function FingerprintSettings({
           }
         />
       </div>
+      <SwitchField
+        checked={settings.fingerprintAutoRecoveryEnabled}
+        onChange={(checked) =>
+          onUpdateSettings({ fingerprintAutoRecoveryEnabled: checked })
+        }
+        label={copy.settings.fingerprint.autoRecoveryLabel}
+        description={copy.settings.fingerprint.autoRecoveryDescription}
+        checkedText={copy.settings.fingerprint.autoRecoveryCheckedText}
+        uncheckedText={copy.settings.fingerprint.autoRecoveryUncheckedText}
+        disabled={savingSettings}
+      />
+      <SwitchField
+        checked={settings.fingerprintConservativePacing}
+        onChange={(checked) =>
+          onUpdateSettings({ fingerprintConservativePacing: checked })
+        }
+        label={copy.settings.fingerprint.conservativePacingLabel}
+        description={copy.settings.fingerprint.conservativePacingDescription}
+        checkedText={copy.settings.fingerprint.conservativePacingCheckedText}
+        uncheckedText={copy.settings.fingerprint.conservativePacingUncheckedText}
+        disabled={savingSettings}
+      />
       <div className="settingRow">
         <div className="settingMeta">
           <strong>{copy.settings.fingerprint.bankLabel}</strong>

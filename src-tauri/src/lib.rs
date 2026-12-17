@@ -119,7 +119,9 @@ const APP_MENU_SETTINGS_ID: &str = "app_menu_settings";
 const APP_MENU_CHECK_UPDATES_ID: &str = "app_menu_check_updates";
 #[cfg(all(target_os = "macos", debug_assertions))]
 const APP_MENU_OPEN_QUOTA_ONBOARDING_ID: &str = "app_menu_open_quota_onboarding";
-const PERIODIC_USAGE_REFRESH_INTERVAL_SECS: u64 = 60;
+// 后台静默刷新拉长至 5 分钟并附加随机抖动，降低同 IP 多号高频刷 /wham/usage 的关联风控风险。
+const PERIODIC_USAGE_REFRESH_INTERVAL_SECS: u64 = 300;
+const PERIODIC_USAGE_REFRESH_JITTER_MAX_SECS: u64 = 45;
 const PENDING_AUTH_OPERATION_MESSAGE: &str = "已有账号授权流程正在进行，请先完成或取消后再操作。";
 
 #[cfg(target_os = "macos")]
@@ -1610,8 +1612,8 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     #[test]
-    fn periodic_usage_refresh_runs_once_per_minute_on_every_platform() {
-        assert_eq!(PERIODIC_USAGE_REFRESH_INTERVAL_SECS, 60);
+    fn periodic_usage_refresh_uses_conservative_five_minute_interval() {
+        assert_eq!(PERIODIC_USAGE_REFRESH_INTERVAL_SECS, 300);
     }
 
     fn unique_test_dir(name: &str) -> PathBuf {
@@ -3124,7 +3126,12 @@ async fn auto_start_api_proxy_if_enabled(app: AppHandle) {
 fn start_periodic_usage_refresh_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(PERIODIC_USAGE_REFRESH_INTERVAL_SECS)).await;
+            let jitter_secs = (uuid::Uuid::new_v4().as_bytes()[0] as u64)
+                % (PERIODIC_USAGE_REFRESH_JITTER_MAX_SECS + 1);
+            tokio::time::sleep(Duration::from_secs(
+                PERIODIC_USAGE_REFRESH_INTERVAL_SECS + jitter_secs,
+            ))
+            .await;
             let state = app.state::<AppState>();
             log::info!("USAGE_REFRESH_SCHEDULE source=periodic-background action=request");
             match account_service::refresh_all_usage_coordinated(

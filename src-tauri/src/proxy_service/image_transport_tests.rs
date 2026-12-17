@@ -145,7 +145,17 @@ fn image_usage_metadata() -> ApiProxyUsageMetadata {
 fn assert_native_image_headers(request: &RecordedImageRequest) {
     assert_eq!(request.headers["accept"], "application/json");
     assert_eq!(request.headers["content-type"], "application/json");
-    assert_eq!(request.headers["x-codex-image-turn-id"], "image-test-turn");
+    let expected_scoped_session =
+        derive_account_scoped_uuid("image-account", "session-id", "image-test-turn");
+    assert_eq!(
+        request.headers["x-codex-image-turn-id"],
+        expected_scoped_session.as_str()
+    );
+    assert_eq!(
+        request.headers["session-id"],
+        expected_scoped_session.as_str()
+    );
+    assert_ne!(request.headers["x-codex-image-turn-id"], "image-test-turn");
     assert_eq!(request.headers["chatgpt-account-id"], "image-account");
     assert!(!request.headers.contains_key(RESPONSES_LITE_HEADER));
     assert_eq!(request.body["model"], "gpt-image-2");
@@ -173,6 +183,7 @@ async fn image_generation_sends_native_model_and_json_contract() {
         &image_test_headers(),
         &converted.upstream_payload,
         CodexUpstreamEndpoint::ImageGeneration,
+        false,
     )
     .await
     .expect("forward native generation");
@@ -212,6 +223,7 @@ async fn image_edit_and_variation_use_native_edits_and_preserve_references() {
             &image_test_headers(),
             &converted.upstream_payload,
             CodexUpstreamEndpoint::ImageEdit,
+            false,
         )
         .await
         .expect("forward native edit");
@@ -256,6 +268,7 @@ async fn image_relay_preserves_responses_transport_and_controller_override() {
             &image_test_headers(),
             &converted.upstream_payload,
             endpoint,
+            false,
         )
         .await
         .expect("forward relay image");
@@ -285,6 +298,7 @@ async fn image_transport_changes_leave_normal_responses_unchanged() {
         &image_test_headers(),
         &payload,
         CodexUpstreamEndpoint::Responses,
+        false,
     )
     .await
     .expect("forward regular responses");
@@ -313,6 +327,7 @@ async fn recent_gpt_models_reach_the_responses_endpoint_with_lite_metadata() {
             &headers,
             &payload,
             CodexUpstreamEndpoint::Responses,
+            false,
         )
         .await
         .unwrap();
@@ -349,6 +364,7 @@ async fn image_native_json_stream_emits_one_completion_and_done() {
         &image_test_headers(),
         &payload,
         CodexUpstreamEndpoint::ImageGeneration,
+        false,
     )
     .await
     .expect("native JSON upstream");
@@ -409,6 +425,7 @@ async fn image_native_bad_response_stream_reports_error_without_completion() {
             &image_test_headers(),
             &payload,
             CodexUpstreamEndpoint::ImageGeneration,
+            false,
         )
         .await
         .expect("native upstream transport");
@@ -454,6 +471,7 @@ async fn image_2_5_generation_preserves_requested_model_on_the_wire() {
             &image_test_headers(),
             &converted.upstream_payload,
             CodexUpstreamEndpoint::ImageGeneration,
+            false,
         )
         .await
         .unwrap();
