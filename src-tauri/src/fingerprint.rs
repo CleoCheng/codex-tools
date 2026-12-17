@@ -4239,6 +4239,9 @@ pub(crate) async fn probe_account_fingerprints_internal(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SentinelVerdict {
     Healthy,
+    /// Persistent 模式（reasoning.effort=disabled）等由模型自主分配思考深度的流量：
+    /// 不触发低思考误报、不误清重推理档位已累计的可疑 streak，但仍计入周期健康抽检。
+    PassiveTraffic,
     SuspiciousLowReasoning,
     ImmediateModelMismatch,
     Ignored,
@@ -4317,6 +4320,16 @@ fn sentinel_tracker_complete_probe(
     }
 }
 
+fn is_sentinel_non_lightweight_model(model: &str) -> bool {
+    let model_lower = model.trim().to_ascii_lowercase();
+    if model_lower.is_empty() {
+        return false;
+    }
+    !["luna", "mini", "nano", "spark"]
+        .iter()
+        .any(|needle| model_lower.contains(needle))
+}
+
 fn is_heavy_reasoning_target(model: &str, effort: Option<&str>) -> bool {
     let Some(effort) = effort else {
         return false;
@@ -4325,13 +4338,16 @@ fn is_heavy_reasoning_target(model: &str, effort: Option<&str>) -> bool {
     if !matches!(effort_lower.as_str(), "high" | "xhigh" | "max" | "ultra") {
         return false;
     }
-    let model_lower = model.trim().to_ascii_lowercase();
-    if model_lower.is_empty() {
+    is_sentinel_non_lightweight_model(model)
+}
+
+fn is_persistent_sentinel_target(model: &str, effort: Option<&str>) -> bool {
+    let Some(effort) = effort else {
         return false;
-    }
-    !["luna", "mini", "nano", "spark"]
-        .iter()
-        .any(|needle| model_lower.contains(needle))
+    };
+    let effort_lower = effort.trim().to_ascii_lowercase();
+    matches!(effort_lower.as_str(), "disabled" | "persistent")
+        && is_sentinel_non_lightweight_model(model)
 }
 
 fn classify_sentinel_observation_with_fallbacks(
@@ -4346,6 +4362,18 @@ fn classify_sentinel_observation_with_fallbacks(
         ) {
             return SentinelVerdict::ImmediateModelMismatch;
         }
+    }
+    if is_persistent_sentinel_target(&obs.model, obs.reasoning_effort.as_deref()) {
+        if obs
+            .reasoning_tokens
+            .is_some_and(|tokens| tokens >= SENTINEL_HEALTHY_REASONING_THRESHOLD)
+        {
+            return SentinelVerdict::Healthy;
+        }
+        if obs.output_tokens.unwrap_or(0) >= SENTINEL_MIN_OUTPUT_TOKENS {
+            return SentinelVerdict::PassiveTraffic;
+        }
+        return SentinelVerdict::Ignored;
     }
     if !is_heavy_reasoning_target(&obs.model, obs.reasoning_effort.as_deref()) {
         return SentinelVerdict::Ignored;
@@ -4483,7 +4511,8 @@ impl SentinelTracker {
         waiter: Option<oneshot::Sender<bool>>,
         now: i64,
     ) -> Option<SentinelTrigger> {
-        match classify_sentinel_observation_with_fallbacks(obs, fallback_models) {
+        let verdict = classify_sentinel_observation_with_fallbacks(obs, fallback_models);
+        match verdict {
             SentinelVerdict::ImmediateModelMismatch => {
                 self.quarantine_on_mismatch(&obs.account_key, now);
                 if self.is_in_flight(&obs.account_key) {
@@ -4509,9 +4538,11 @@ impl SentinelTracker {
                     SentinelTriggerReason::ImmediateModelMismatch,
                 ))
             }
-            SentinelVerdict::Healthy => {
-                self.streaks.insert(obs.account_key.clone(), 0);
-                self.last_low_reasoning_clean_at.remove(&obs.account_key);
+            SentinelVerdict::Healthy | SentinelVerdict::PassiveTraffic => {
+                if matches!(verdict, SentinelVerdict::Healthy) {
+                    self.streaks.insert(obs.account_key.clone(), 0);
+                    self.last_low_reasoning_clean_at.remove(&obs.account_key);
+                }
                 if let Some(tx) = waiter {
                     let _ = tx.send(false);
                 }
@@ -6504,6 +6535,79 @@ mod tests {
         assert_eq!(
             recovery_probe_due_with_pacing(&account, &summary, 10_000 + 6 * 3600, true),
             RecoveryEligibility::Due
+        );
+    }
+
+    #[test]
+    fn sentinel_persistent_mode_avoids_false_low_reasoning_and_keeps_periodic_audit() {
+        let mut tracker = SentinelTracker::default();
+        let now = 50_000;
+
+        // Seed 2 suspicious xhigh calls (streak = 2, just under threshold 3).
+        let xhigh_low = ProxySentinelObservation {
+            account_key: "acc_persist".to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.3-astra".to_string()),
+            reasoning_effort: Some("xhigh".to_string()),
+            input_tokens: Some(1200),
+            cached_input_tokens: Some(0),
+            output_tokens: Some(120),
+            reasoning_tokens: Some(0),
+        };
+        assert!(tracker.record_dispatch_with_fallbacks(&xhigh_low, &[], None, now).is_none());
+        assert!(tracker.record_dispatch_with_fallbacks(&xhigh_low, &[], None, now + 1).is_none());
+        assert_eq!(tracker.streaks.get("acc_persist").copied(), Some(2));
+
+        // Persistent mode (wire "disabled") with reasoning_tokens=0 and real output:
+        // must NOT trigger SuspiciousLowReasoning and must NOT clear the active xhigh streak.
+        let persistent_low = ProxySentinelObservation {
+            account_key: "acc_persist".to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.3-astra".to_string()),
+            reasoning_effort: Some("disabled".to_string()),
+            input_tokens: Some(1000),
+            cached_input_tokens: Some(0),
+            output_tokens: Some(120),
+            reasoning_tokens: Some(0),
+        };
+        assert_eq!(
+            classify_sentinel_observation_with_fallbacks(&persistent_low, &[]),
+            SentinelVerdict::PassiveTraffic
+        );
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&persistent_low, &[], None, now + 2)
+            .is_none());
+        assert_eq!(tracker.streaks.get("acc_persist").copied(), Some(2));
+        assert_eq!(tracker.healthy_calls.get("acc_persist").copied(), Some(1));
+
+        // Periodic audit still fires after enough Persistent-mode calls so silent degradation is caught.
+        let audit_interval = if is_conservative_pacing_enabled() {
+            SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL_CONSERVATIVE
+        } else {
+            SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL
+        };
+        let mut audit_trigger = None;
+        for step in 2..=audit_interval {
+            audit_trigger = tracker.record_dispatch_with_fallbacks(
+                &persistent_low,
+                &[],
+                None,
+                now + 10 + step as i64,
+            );
+        }
+        assert_eq!(
+            audit_trigger.map(|t| t.reason),
+            Some(SentinelTriggerReason::PeriodicAudit)
+        );
+
+        // Hard model mismatch still triggers immediately even in Persistent mode.
+        let persistent_mismatch = ProxySentinelObservation {
+            response_model: Some("gpt-5.6-luna".to_string()),
+            ..persistent_low
+        };
+        assert_eq!(
+            classify_sentinel_observation_with_fallbacks(&persistent_mismatch, &[]),
+            SentinelVerdict::ImmediateModelMismatch
         );
     }
 }

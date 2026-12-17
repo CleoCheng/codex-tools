@@ -111,3 +111,40 @@ fn disabled_key_and_image_only_key_have_no_native_models() {
         assert!(!catalog["models"].as_array().unwrap().is_empty());
     }
 }
+
+#[test]
+fn restricted_key_filters_codex_supported_reasoning_levels_and_persistent() {
+    let restricted = ApiProxyKey {
+        allowed_reasoning_efforts: vec!["xhigh".into(), "max".into()],
+        ..ApiProxyKey::default()
+    };
+    let catalog = catalog_for_key(&AppSettings::default(), &restricted, false);
+    let astra = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["slug"] == "gpt-6.3-astra")
+        .unwrap();
+    let efforts: Vec<&str> = astra["supported_reasoning_levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|level| level["effort"].as_str())
+        .collect();
+    assert_eq!(efforts, vec!["xhigh", "max", "ultra"]);
+    assert_eq!(astra["default_reasoning_level"], "xhigh");
+
+    let unrestricted = ApiProxyKey::default();
+    let full_catalog = catalog_for_key(&AppSettings::default(), &unrestricted, false);
+    let full_astra = full_catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["slug"] == "gpt-6.3-astra")
+        .unwrap();
+    assert!(full_astra["supported_reasoning_levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|level| level["effort"] == "persistent"));
+}

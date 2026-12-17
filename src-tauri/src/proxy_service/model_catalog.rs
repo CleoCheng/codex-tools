@@ -152,6 +152,19 @@ pub(super) fn is_gpt6_sol_or_luna_model(model: &str) -> bool {
 pub(super) fn validate_reasoning(model: &str, effort: Option<&str>) -> Result<(), String> {
     let normalized = effort.map(|value| value.trim().to_ascii_lowercase());
     let effort = normalized.as_deref();
+    if matches!(effort, Some("disabled" | "persistent")) {
+        let catalog = super::discovery::snapshot();
+        let family = normalize_model_for_permissions(model);
+        let supported = catalog
+            .metadata(&family)
+            .and_then(|metadata| metadata["supported_reasoning_levels"].as_array())
+            .is_some_and(|levels| levels.iter().any(|level| level["effort"] == "persistent"));
+        return if supported {
+            Ok(())
+        } else {
+            Err(format!("{model} 不支持推理强度 disabled"))
+        };
+    }
     if (model == "gpt-6.1-terra" || model.starts_with("gpt-6.1-terra-"))
         && matches!(effort, Some("none" | "minimal"))
     {

@@ -300,8 +300,10 @@ export function ProxyKeys({ workspace }: { workspace: ApiProxyWorkspace }) {
                             <strong>{log.model}</strong>
                             <span>{log.route ?? "--"}</span>
                             <span>
-                              {log.reasoningEffort ?? "--"} /{" "}
-                              {log.serviceTier ?? "--"}
+                              {log.reasoningEffort === "disabled"
+                                ? "persistent"
+                                : (log.reasoningEffort ?? "--")}{" "}
+                              / {log.serviceTier ?? "--"}
                             </span>
                             <span>
                               {log.calls} {proxyCopy.keyCallsLabel},{" "}

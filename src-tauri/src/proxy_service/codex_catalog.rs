@@ -1,6 +1,59 @@
 //! Native Codex metadata, separate from the lightweight OpenAI /v1/models list.
-use super::{api_proxy_visible_models_for_key, ApiProxyKey, AppSettings};
+use super::{
+    api_proxy_key_allows_persistent_mode, api_proxy_visible_models_for_key, ApiProxyKey,
+    AppSettings,
+};
 use serde_json::{json, Value};
+
+fn filter_model_reasoning_levels_for_key(model: &mut Value, key: &ApiProxyKey) {
+    if key.allowed_reasoning_efforts.is_empty() {
+        return;
+    }
+    let allows_persistent = api_proxy_key_allows_persistent_mode(key);
+    let allows_max = key
+        .allowed_reasoning_efforts
+        .iter()
+        .any(|effort| effort == "max");
+    let default_effort = model
+        .get("default_reasoning_level")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fallback = {
+        let Some(levels) = model
+            .get_mut("supported_reasoning_levels")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        levels.retain(|level| {
+            let Some(effort) = level.get("effort").and_then(Value::as_str) else {
+                return false;
+            };
+            if effort == "persistent" {
+                return allows_persistent;
+            }
+            if effort == "ultra" {
+                return allows_max;
+            }
+            key.allowed_reasoning_efforts
+                .iter()
+                .any(|allowed| allowed == effort)
+        });
+        default_effort.as_deref().and_then(|current| {
+            if levels
+                .iter()
+                .any(|level| level["effort"].as_str() == Some(current))
+            {
+                None
+            } else {
+                levels.first().and_then(|level| level.get("effort")).cloned()
+            }
+        })
+    };
+    if let Some(fallback) = fallback {
+        model["default_reasoning_level"] = fallback;
+    }
+}
 
 pub(super) fn catalog_for_key(
     settings: &AppSettings,
@@ -19,6 +72,10 @@ pub(super) fn catalog_for_key(
                     .is_some_and(|slug| visible.iter().any(|name| name == slug))
         })
         .cloned()
+        .map(|mut model| {
+            filter_model_reasoning_levels_for_key(&mut model, key);
+            model
+        })
         .collect();
     if agy_installed && key.enabled {
         models.extend(
