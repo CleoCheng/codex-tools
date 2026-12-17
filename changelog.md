@@ -2,6 +2,24 @@
 
 ### Released
 
+- v3.3.6
+
+#### English
+
+1. Isolate per-account proxy identity headers and payloads across the ChatGPT account pool: deterministically derive per-account UUIDs for `x-codex-installation-id`, `x-codex-window-id`, `session-id`, `thread-id`, `x-codex-parent-thread-id`, `x-codex-image-turn-id`, and `prompt_cache_key` (preserving within-account Prompt Cache & session continuity while preventing cross-account linkage), generate a fresh `x-client-request-id` per upstream attempt, strip `traceparent`/`tracestate`, and bind `x-codex-turn-state` to its issuing account so sticky routing tokens are never replayed onto another account or during failover.
+2. Add a global upstream overload circuit breaker in API proxy failover: stop fanning out after `3` consecutive `server_is_overloaded` / `Selected model is at capacity` accounts in a single request and return `503 Service Unavailable`, capping SSE preflight retries to `6` to prevent storming the entire pool from one IP during upstream capacity outages.
+3. Throttle background `/wham/usage` polling: widen the periodic background refresh interval from `60s` to `300s` (+ `0–45s` jitter) and cap background worker concurrency to `2` with `300–750ms` randomized stagger between accounts (keeping foreground manual refresh responsive).
+4. Fix the 60-second recovery probe storm bug and harden recovery anti-flapping: always record `last_recovery_attempt_at` and disable early window-reset bypass after probe errors, track `disabled_window_reset_at` at disable time, enforce relapse backoff (`last_reenabled_at` within `3h` starts backoff at step 2), guard idle `0%` 5h-window accounts for `6h`, and enforce global inter-account recovery spacing (`10m` conservative / `2m` standard).
+5. Add **Background auto-recovery probes** (`fingerprintAutoRecoveryEnabled`, default on) and **Conservative anti-risk pacing** (`fingerprintConservativePacing`, default on) in Settings: conservative mode runs batch/recovery probes single-account serialized with `3–5s` account stagger and `1–2s` sample stagger, stretches recovery backoff to `2h -> 4h -> 8h -> 12h -> 24h` (+ `0–15m` jitter), and widens passive sentinel periodic audits to `48` calls / `2h`.
+
+#### 中文
+
+1. 代理池全链路按账号隔离可关联上下文头与载荷：为 `x-codex-installation-id`、`x-codex-window-id`、`session-id`、`thread-id`、`x-codex-parent-thread-id`、`x-codex-image-turn-id` 及 `prompt_cache_key` 生成「账号维度确定性派生 UUID」（既保留单账号内 Prompt Cache 与会话连贯性，又彻底切断跨账号关联），每次上游尝试生成全新 `x-client-request-id`，移除 `traceparent`/`tracestate`，并建立 `x-codex-turn-state` 归属台账，严禁跨号或在故障转移时重放旧账号的粘性路由令牌。
+2. 新增反代全局上游满载熔断机制：单次请求连续遇到 `3` 个账号返回 `server_is_overloaded` / `Selected model is at capacity` 时立即熔断并返回 `503 Service Unavailable`，并将 SSE 预检换号上限收紧至 `6` 次，彻底杜绝上游模型全局拥堵时单 IP 瞬时横扫整个账号池。
+3. 限流后台 `/wham/usage` 额度轮询：后台周期刷新间隔由 `60s` 拉长至 `300s`（叠加 `0~45s` 随机抖动），后台并发上限降至 `2` 并增加账号间 `300~750ms` 随机错峰（前台手动刷新仍保持高速响应）。
+4. 修复降智恢复探针 60 秒重试风暴 Bug 并强化防抖动：无论探测成功或网络报错均记录 `last_recovery_attempt_at` 且出错后禁止早于退避期绕过；停用时锁定 `disabled_window_reset_at` 防止重置窗口漂移误触发；新增 3 小时内复发降智自动升档退避、空置 `0%` 5h 窗口 6 小时冷静期，以及跨账号全局复检最小间距（保守 `10` 分钟 / 标准 `2` 分钟）。
+5. 设置页新增「后台自动恢复检测」（`fingerprintAutoRecoveryEnabled`，默认开启）与「保守风控检测节流」（`fingerprintConservativePacing`，默认开启）开关：保守模式下批量检测与后台复检改为单账号串行错峰（账号间 `3~5s`、样本间 `1~2s` 随机延迟），退避拉长至 `2h -> 4h -> 8h -> 12h -> 24h`（含 `0~15m` 随机抖动），并将被动哨兵定期健康复审放宽至 `48` 次调用 / `2h` 冷却。
+
 - v3.3.5
 
 #### English
