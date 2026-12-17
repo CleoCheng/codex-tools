@@ -2,6 +2,20 @@
 
 ### Released
 
+- v3.3.7
+
+#### English
+
+1. Sync upstream `170-carry/codex-tools` PR `#266` to fix Codex Persistent (`∞`) mode requests being rejected with `不支持的推理强度: disabled`: preserve wire `reasoning.effort = "disabled"` and `configuration_update` input items across `/v1/responses`, WebSocket `response.create`, and `/v1/responses/compact`, skip injecting `summary: "auto"` in Persistent mode, validate Persistent support against the model catalog (`supported_reasoning_levels`), keep Chat Completions & Anthropic strict, preserve `"disabled"` in proxy usage logs, and prevent restricted API keys from falling back to `xhigh` to bypass reasoning restrictions.
+2. Optimize Persistent-mode normalization, catalog discovery, and UI clarity on top of PR `#266`: also accept catalog slug `"persistent"` -> wire `"disabled"` (mirroring `"ultra"` -> `"max"`), normalize & validate `reasoning` / legacy `reasoning_effort` consistently before catalog checks in `/v1/responses/compact`, resolve dated snapshots & aliases via `normalize_model_for_permissions`, filter `supported_reasoning_levels` (including `persistent` and `ultra`) in Codex `/models` for restricted API keys so clients do not offer forbidden modes, and display `"disabled"` as `persistent` in Proxy Key usage logs.
+3. Make the passive fingerprint sentinel Persistent-mode aware: classify variable-depth Persistent turns (`reasoning.effort = "disabled"`) as `PassiveTraffic` so they never trigger false-positive low-reasoning alerts or reset active `xhigh`/`max` streaks, while still counting completed Persistent turns toward conservative periodic health audits (`48` calls / `2h`) and preserving immediate hard `response.model` mismatch protection.
+
+#### 中文
+
+1. 同步原仓库 `170-carry/codex-tools` PR `#266`，修复本机反代拒绝 Codex Persistent（连续模式 `∞`）请求报 `不支持的推理强度: disabled` 的问题：在 `/v1/responses`、WebSocket `response.create` 与 `/v1/responses/compact` 路径保留 `reasoning.effort = "disabled"` 与 `configuration_update` 输入项，持续模式不再额外注入 `summary: "auto"`，仅对模型目录声明支持 `persistent` 的模型放行，Chat Completions 与 Anthropic 维持既有规则，并在受限平台 Key 鉴权中防止未知推理值回退 `xhigh` 绕过限制。
+2. 在 PR `#266` 基础上补齐多处工程优化：同步支持目录标识 `persistent` 自动映射为 wire 值 `disabled`（与 `ultra -> max` 对齐）；修复 `compact` 路径先校验后归一化的顺序问题并补齐 `reasoning_effort` 兼容与非字符串拦截；通过 `normalize_model_for_permissions` 兼容模型别名与日期后缀；在 Codex `/models` 目录中按受限平台 Key 同步裁剪 `supported_reasoning_levels`（含 `persistent` / `ultra`），避免客户端面板露出无权选项；反代 Key 用量日志中将 `disabled` 友好展示为 `persistent`。
+3. 优化本分支被动降智哨兵以适配 Persistent 模式：新增 `PassiveTraffic` 分类，避免模型在 Persistent 模式下自主调整思考深度导致低思考误报或误清 `xhigh`/`max` 异常计数，同时继续计入保守周期健康抽检（`48` 次调用 / `2h`）并保持硬 `response.model` 失配秒级拦截，确保长期使用连续模式时依然具备静默降智兜底监控。
+
 - v3.3.6
 
 #### English
