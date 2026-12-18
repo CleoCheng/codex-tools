@@ -2,6 +2,20 @@
 
 ### Released
 
+- v3.3.9
+
+#### English
+
+1. Harden transport-layer and client-identity isolation across the entire ChatGPT account pool: give every ChatGPT account its own isolated `reqwest::Client` TCP/TLS/HTTP2 connection pool in `UpstreamHttp` (full HTTP/2 Keep-Alive reuse within the same account, zero cross-account HTTP/2 multiplexing across different accounts), isolate batch fingerprint probe HTTP clients per account, and replace remaining `codex-tools/0.1` / `codex-tools-proxy/0.1` `User-Agent` headers across `/wham/usage`, OAuth token refresh/exchange, proxy defaults, warmup, and active probes with genuine Codex CLI identity headers (`User-Agent: codex_cli_rs/<version>`, `Originator`, `Version`, plus `x-client-request-id` and account-scoped `x-codex-installation-id`).
+2. Add a zero-overhead real-traffic **Soft-Degradation Reasoning-Budget Baseline Engine** inside the passive sentinel: build robust per-(model, effort) median reasoning-token baselines across both per-account and pool peer windows on substantive heavy-reasoning turns (`high`/`xhigh`/`max`/`ultra`, filtering out short cached tool calls); when an account exhibits 4 consecutive severe thinking-budget drops (`>75%` below baseline and reasoning-to-output ratio `< 0.20`), softly deprioritize it (`30m -> 60m`) with **zero extra probe requests**, flag long-context (`>= 32k` input) splits separately, and auto-clear upon a confirmed healthy heavy-reasoning turn.
+3. Upgrade heavy-vs-low **Effort-Mismatch Quarantine** from a flat `5m` window to escalating backoff (`15m -> 30m -> 60m`), respect the user's configured **5h minimum remaining quota floor** (plus expired `reset_at` windows) inside both background periodic audits and auto-recovery probes, and surface active runtime sentinel alerts (`思考骤降` / `长文本降权` / `重推理降权` / `模型失配`) directly in the Accounts list badge, hover tooltip, and detail panel with one-click manual clear.
+
+#### 中文
+
+1. 全链路升级账号池传输层与客户端身份隔离：在反代 `UpstreamHttp` 中为每个 ChatGPT 账号分配独立 `reqwest::Client`（同号内完整保留 Keep-Alive / HTTP/2 复用，跨号彻底杜绝多账号复用同一条 TCP/TLS/HTTP2 连接）；批量指纹检测改为单号独立 HTTP 客户端；全面清除 `/wham/usage`、OAuth 刷新/换取令牌、反代默认客户端、预热与主动探针中残留的 `codex-tools/0.1` 等管理工具 `User-Agent`，统一对齐真实 Codex CLI 请求头（`codex_cli_rs/<version>`、`Originator`、`Version`、`x-client-request-id` 与按账号隔离的 `x-codex-installation-id`）。
+2. 在被动哨兵中新增**零额外请求的真实流量“同权重软降智”基线引擎**：针对重推理档位（`high` / `xhigh` / `max` / `ultra`）的实质性长任务（自动过滤短回复与高缓存工具调用），建立单号 + 全池分桶思考 token 中位数基线；当某账号连续 4 次思考预算骤降（跌破基线 `25%` 且思考/输出占比 `< 20%`）时，**不发任何主动探针**直接软降权（`30m -> 60m`），同时单独识别长文本（`>= 32k` 输入）分流降智，并在恢复正常重推理后自动解除预警。
+3. 升级**推理档位分裂隔离**为阶梯退避（`15m -> 30m -> 60m`），使周期健康抽检与后台自动恢复探测统一遵守用户配置的 **5H 最低剩余额度保护红线**（并修复已过期重置窗口误延后问题）；同步将运行期被动哨兵预警（`思考骤降` / `长文本降权` / `重推理降权` / `模型失配`）实时透出至账号列表徽章、悬浮详情与侧边详情面板，支持一键手动解除临时降权。
+
 - v3.3.8
 
 #### English
