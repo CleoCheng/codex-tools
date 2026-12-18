@@ -2,6 +2,22 @@
 
 ### Released
 
+- v3.3.8
+
+#### English
+
+1. Add a configurable **Window close behavior** (`windowCloseBehavior`: `minimizeToTray` / `exit`) in General Settings for both Windows and macOS: choose whether clicking the top-right close button hides the window to the system tray (keeping the local API proxy running in the background) or exits the entire application cleanly.
+2. Add Cockpit-Tools-inspired **Account Groups** (`apiProxyAccountPools`) and **Client Key pool binding** (`ApiProxyKey.accountPoolId`), plus optional `x-codex-tools-pool` / `x-codex-tools-group` header routing for unrestricted keys: partition accounts into isolated groups with per-group sequential state and fail-closed isolation so concurrent workflows (or Magpie / multi-key setups) never compete for the same 5h quota or Prompt Cache.
+3. Add **Concurrent multi-task session auto-spread** (`apiProxyConcurrentSessionIsolation`, enabled by default in `sequential` mode) with **parent-child subagent affinity inheritance** (`x-codex-parent-thread-id`) and in-flight anti-collision guards: simultaneous tasks automatically bind to separate idle accounts to preserve Prompt Cache hit rates, each task and its subagents stay sticky on one account, and single-task sessions still reuse the primary account without waking unnecessary accounts.
+4. Add a global **5h minimum remaining quota guard** (`apiProxyFiveHourMinRemainingPercent`, `0%–80%`) across all load-balancing modes and groups, backed by zero-cost live quota tracking from upstream HTTP headers (`x-codex-primary-used-percent`) and SSE `codex.rate_limits` events (automatically treating expired `reset_at` windows as reset): once an account drops below the configured 5h remaining floor (e.g. `10%`), new requests will no longer select it.
+
+#### 中文
+
+1. 通用设置新增跨平台（Windows / macOS）**关闭按钮行为**开关（`windowCloseBehavior`）：可自由选择点击右上角关闭按钮时「缩小到系统托盘（保持反代后台运行）」或「退出整个应用」。
+2. 参考 Cockpit Tools 方案新增**账号分组池**（`apiProxyAccountPools`）与**下游 Key 分组绑定**（`accountPoolId`），同时为未锁定分组的 Key 支持 `x-codex-tools-pool` / `x-codex-tools-group` 请求头动态路由：不同分组拥有独立顺序指针与 fail-closed 硬隔离，适配 Magpie 或多 Key 多任务并发互不干扰。
+3. 在 `sequential`（逐个）模式内置**并发多任务自动分号**（`apiProxyConcurrentSessionIsolation`，默认开启）与**子 Agent 父会话继承**（`x-codex-parent-thread-id`）及在途防撞车锁：同时运行多个任务时自动分散绑定到不同空闲账号以大幅提升 Prompt Cache 命中率，同任务及其子 Agent 持续粘在同一个账号上，单任务时仍只复用主账号不额外唤醒多余账号，兼顾高缓存与低降智风险。
+4. 新增全模式与全分组生效的 **5h 最低剩余额度保护**（`apiProxyFiveHourMinRemainingPercent`，可设 `0%~80%`，如 `10%`），并零额外请求开销地从上游响应头（`x-codex-primary-used-percent`）及 SSE `codex.rate_limits` 实时采集最新 5h 用量（自动识别已过期重置窗口）：某账号 5h 剩余额度低于设定阈值后，新请求将不再选用该账号。
+
 - v3.3.7
 
 #### English
