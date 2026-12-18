@@ -3060,25 +3060,40 @@ fn force_stop_running_codex() -> Result<(), String> {
     Ok(())
 }
 
+static WINDOW_CLOSE_TO_TRAY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn sync_runtime_window_close_behavior(behavior: crate::models::WindowCloseBehavior) {
+    WINDOW_CLOSE_TO_TRAY.store(
+        matches!(behavior, crate::models::WindowCloseBehavior::MinimizeToTray),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+fn should_close_window_to_tray() -> bool {
+    WINDOW_CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn handle_window_close_to_background(window: &tauri::Window, event: &WindowEvent) {
     window_state::on_event(window, event);
-    #[cfg(target_os = "macos")]
     if let WindowEvent::CloseRequested { api, .. } = event {
-        api.prevent_close();
-        if let Err(err) = window.hide() {
-            log::warn!("隐藏窗口失败: {err}");
+        if should_close_window_to_tray() {
+            api.prevent_close();
+            if let Err(err) = window.hide() {
+                log::warn!("隐藏窗口失败: {err}");
+            } else {
+                let _ = window
+                    .app_handle()
+                    .emit(MAIN_WINDOW_VISIBILITY_CHANGED_EVENT, false);
+            }
+            #[cfg(target_os = "macos")]
+            if let Err(err) = window.app_handle().set_dock_visibility(false) {
+                log::warn!("隐藏 Dock 图标失败: {err}");
+            }
         } else {
-            let _ = window
-                .app_handle()
-                .emit(MAIN_WINDOW_VISIBILITY_CHANGED_EVENT, false);
+            window_state::save(window.app_handle());
+            window.app_handle().exit(0);
         }
-        if let Err(err) = window.app_handle().set_dock_visibility(false) {
-            log::warn!("隐藏 Dock 图标失败: {err}");
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (window, event);
     }
 }
 
@@ -3438,6 +3453,9 @@ pub fn run() {
                 startup_store_ready(store::sync_current_auth_account_on_startup(app.handle()))?;
             setup_macos_app_menu(app.handle())?;
             if store_ready {
+                if let Ok(loaded) = store::load_store(app.handle()) {
+                    sync_runtime_window_close_behavior(loaded.settings.window_close_behavior);
+                }
                 tray::setup_system_tray(app.handle())?;
             }
             fingerprint::init_fingerprint_bank_on_startup(app.handle());

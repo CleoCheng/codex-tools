@@ -60,6 +60,7 @@ export function useProxyKeys({
       allowedModels: [],
       allowedReasoningEfforts: [],
       allowedServiceTiers: [],
+      accountPoolId: null,
     });
     setNewApiProxyKeyLabel("");
     setNewApiProxyKeyValue("");

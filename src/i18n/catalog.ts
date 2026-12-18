@@ -337,6 +337,27 @@ export type MessageCatalog = {
     loadBalanceSequential: string;
     sequentialFiveHourLimitLabel: string;
     sequentialFiveHourLimitDescription: string;
+    fiveHourMinRemainingLabel: string;
+    fiveHourMinRemainingDescription: string;
+    fiveHourMinRemainingDisabled: string;
+    concurrentSessionIsolationLabel: string;
+    concurrentSessionIsolationDescription: string;
+    concurrentSessionIsolationChecked: string;
+    concurrentSessionIsolationUnchecked: string;
+    accountPoolsTitle: string;
+    accountPoolsHelpLabel: string;
+    accountPoolsHelp: string;
+    accountPoolsNamePlaceholder: string;
+    accountPoolsCreateAction: string;
+    accountPoolsEmpty: string;
+    accountPoolsDelete: string;
+    accountPoolsMembersLabel: string;
+    accountPoolsEmptyAccounts: string;
+    accountPoolsBoundKeysLabel: string;
+    keyAccountPoolLabel: string;
+    keyAccountPoolHelpLabel: string;
+    keyAccountPoolHelp: string;
+    keyAccountPoolAll: string;
     modelMenuLabel: string;
     modelMenuDescription: string;
     modelMenuOpen: string;
@@ -548,6 +569,12 @@ export type MessageCatalog = {
       description: string;
       checkedText: string;
       uncheckedText: string;
+    };
+    windowCloseBehavior: {
+      label: string;
+      description: string;
+      minimizeToTray: string;
+      exit: string;
     };
     accountWarmup: {
       label: string;

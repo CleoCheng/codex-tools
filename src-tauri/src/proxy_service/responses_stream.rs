@@ -24,6 +24,13 @@ fn events_with_health(
             match chunk {
                 Ok(chunk) => {
                     for event in decoder.push(&chunk) {
+                        if let Some((storage, metadata)) = health_target.as_ref() {
+                            record_proxy_live_quota_from_sse(
+                                storage,
+                                metadata.account_key.as_deref(),
+                                &event,
+                            );
+                        }
                         health_observer.observe(&event);
                         let event = state.observe(event);
                         if state.terminal {
@@ -47,6 +54,13 @@ fn events_with_health(
             }
         }
         for event in decoder.finish() {
+            if let Some((storage, metadata)) = health_target.as_ref() {
+                record_proxy_live_quota_from_sse(
+                    storage,
+                    metadata.account_key.as_deref(),
+                    &event,
+                );
+            }
             health_observer.observe(&event);
             let event = state.observe(event);
             if state.terminal {

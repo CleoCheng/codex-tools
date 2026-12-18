@@ -1,4 +1,5 @@
 import { ActionMenu } from "../ui/ActionMenu";
+import { EditorMultiSelect } from "../EditorMultiSelect";
 import { uiCopy } from "../../i18n/uiCopy";
 import { Switch } from "../ui/Switch";
 import { getPageLayoutCopy } from "../../i18n/pageLayoutCopy";
@@ -15,6 +16,7 @@ export function ProxyKeys({ workspace }: { workspace: ApiProxyWorkspace }) {
     apiProxyKeyLogs,
     apiProxyKeysLoading,
     apiProxySupportedModels,
+    accountPools,
     savingApiProxyKey,
     onUpdateApiProxyKey,
     onDeleteApiProxyKey,
@@ -181,6 +183,37 @@ export function ProxyKeys({ workspace }: { workspace: ApiProxyWorkspace }) {
                 >
                   <summary>{getPageLayoutCopy(locale).keyDetails}</summary>
                   <div>
+                    <div className="proxyKeyBindingBlock">
+                      <div className="proxySectionTitleWithHelp">
+                        <span className="proxyInlineLabel">
+                          {proxyCopy.keyAccountPoolLabel}
+                        </span>
+                        <ProxyHelpTip label={proxyCopy.keyAccountPoolHelpLabel}>
+                          {proxyCopy.keyAccountPoolHelp}
+                        </ProxyHelpTip>
+                      </div>
+                      <EditorMultiSelect
+                        className="proxyModePicker"
+                        options={[
+                          { id: "", label: proxyCopy.keyAccountPoolAll },
+                          ...accountPools.map((pool) => ({
+                            id: pool.id,
+                            label: `${pool.name} (${pool.accountKeys.length})`,
+                          })),
+                        ]}
+                        value={key.accountPoolId ?? ""}
+                        ariaLabel={proxyCopy.keyAccountPoolLabel}
+                        placeholder={proxyCopy.keyAccountPoolAll}
+                        disabled={savingApiProxyKey}
+                        onChange={(poolId) =>
+                          void onUpdateApiProxyKey({
+                            id: key.id,
+                            accountPoolId: poolId || null,
+                          })
+                        }
+                      />
+                    </div>
+
                     <div className="proxyKeyBindingBlock">
                       <div className="proxySectionTitleWithHelp">
                         <span className="proxyInlineLabel">

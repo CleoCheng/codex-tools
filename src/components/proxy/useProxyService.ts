@@ -6,6 +6,7 @@ export function useProxyService({
   status,
   savedPort,
   sequentialFiveHourLimitPercent,
+  fiveHourMinRemainingPercent,
   starting,
   stopping,
   bindingCodexProxy,
@@ -13,6 +14,7 @@ export function useProxyService({
   onStart,
   onPersistPort,
   onUpdateSequentialFiveHourLimitPercent,
+  onUpdateFiveHourMinRemainingPercent,
 }: ApiProxyPanelProps) {
   const { copy } = useI18n();
   const proxyCopy = copy.apiProxy;
@@ -23,6 +25,10 @@ export function useProxyService({
     number | null
   >(null);
   const commitSequentialLimitRef = useRef<number | null>(null);
+  const [fiveHourMinRemainingDraft, setFiveHourMinRemainingDraft] = useState<
+    number | null
+  >(null);
+  const commitFiveHourMinRemainingRef = useRef<number | null>(null);
   const loadBalanceOptions = useMemo(
     () => [
       { id: "average" as const, label: proxyCopy.loadBalanceAverage },
@@ -46,6 +52,8 @@ export function useProxyService({
     status.codexProxyRestoreAvailable && !busy && !codexProxyBindingBusy;
   const effectiveSequentialLimit =
     sequentialLimitDraft ?? sequentialFiveHourLimitPercent;
+  const effectiveFiveHourMinRemaining =
+    fiveHourMinRemainingDraft ?? fiveHourMinRemainingPercent;
   const rawPort = portInput.trim();
   const effectivePort = !rawPort
     ? 8787
@@ -82,6 +90,27 @@ export function useProxyService({
     },
     [onUpdateSequentialFiveHourLimitPercent, sequentialFiveHourLimitPercent],
   );
+  const commitFiveHourMinRemaining = useCallback(
+    (value: number) => {
+      const nextValue = Math.min(80, Math.max(0, Math.round(value)));
+      if (
+        nextValue === fiveHourMinRemainingPercent ||
+        commitFiveHourMinRemainingRef.current === nextValue
+      ) {
+        setFiveHourMinRemainingDraft(null);
+        return;
+      }
+
+      commitFiveHourMinRemainingRef.current = nextValue;
+      void Promise.resolve(
+        onUpdateFiveHourMinRemainingPercent(nextValue),
+      ).finally(() => {
+        commitFiveHourMinRemainingRef.current = null;
+        setFiveHourMinRemainingDraft(null);
+      });
+    },
+    [fiveHourMinRemainingPercent, onUpdateFiveHourMinRemainingPercent],
+  );
   const handleStart = async () => {
     await persistPortIfNeeded(effectivePort);
     await onStart(effectivePort);
@@ -101,6 +130,10 @@ export function useProxyService({
     canBindCodexProxy,
     canRestoreCodexProxy,
     effectiveSequentialLimit,
+    fiveHourMinRemainingDraft,
+    setFiveHourMinRemainingDraft,
+    effectiveFiveHourMinRemaining,
+    commitFiveHourMinRemaining,
     rawPort,
     effectivePort,
     persistPortIfNeeded,

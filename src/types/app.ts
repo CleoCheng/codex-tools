@@ -295,6 +295,14 @@ export type ApiProxyStatus = {
   lastError: string | null;
 };
 
+export type WindowCloseBehavior = "minimizeToTray" | "exit";
+
+export type ApiProxyAccountPool = {
+  id: string;
+  name: string;
+  accountKeys: string[];
+};
+
 export type ApiProxyKey = {
   id: string;
   label: string;
@@ -303,6 +311,7 @@ export type ApiProxyKey = {
   allowedModels: string[];
   allowedReasoningEfforts: string[];
   allowedServiceTiers: string[];
+  accountPoolId?: string | null;
   createdAt: number;
   updatedAt: number;
 };
@@ -313,6 +322,7 @@ export type CreateApiProxyKeyInput = {
   allowedModels: string[];
   allowedReasoningEfforts: string[];
   allowedServiceTiers: string[];
+  accountPoolId?: string | null;
 };
 
 export type UpdateApiProxyKeyInput = {
@@ -322,6 +332,7 @@ export type UpdateApiProxyKeyInput = {
   allowedModels?: string[];
   allowedReasoningEfforts?: string[];
   allowedServiceTiers?: string[];
+  accountPoolId?: string | null;
 };
 
 export type ApiProxyKeyUsageLogEntry = {
@@ -514,6 +525,9 @@ export type AppSettings = {
   apiProxyLoadBalanceMode: ApiProxyLoadBalanceMode;
   accountOrder: string[];
   apiProxySequentialFiveHourLimitPercent: number;
+  apiProxyFiveHourMinRemainingPercent: number;
+  apiProxyConcurrentSessionIsolation: boolean;
+  apiProxyAccountPools: ApiProxyAccountPool[];
   apiProxyDisabledModels: string[];
   autoAccountWarmupEnabled: boolean;
   autoAccountWarmupScheduleEnabled: boolean;
@@ -530,6 +544,7 @@ export type AppSettings = {
   locale: AppLocale;
   skippedUpdateVersion: string | null;
   autoSilentUpdate: boolean;
+  windowCloseBehavior: WindowCloseBehavior;
 };
 
 export type ModelFingerprintProbe = {

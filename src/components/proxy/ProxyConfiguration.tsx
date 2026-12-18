@@ -1,4 +1,5 @@
 import { Presence } from "../ui/Presence";
+import { ProxyAccountPools } from "./ProxyAccountPools";
 import { ProxyKeys } from "./ProxyKeys";
 import { ProxyModelDialog } from "./ProxyModelDialog";
 import { ProxyRouting } from "./ProxyRouting";
@@ -13,7 +14,7 @@ export function ProxyConfiguration({workspace}: {workspace: ApiProxyWorkspace}) 
  const text=uiCopy(locale);
  const {status,proxyCopy,refreshingApiKey,onRefreshApiKey}=workspace;
  return <div className="proxySectionContent proxyConfigurationContent">
-  <SectionGroup title={text.routing}><ProxyRouting workspace={workspace}/></SectionGroup>
+  <SectionGroup title={text.routing}><ProxyRouting workspace={workspace}/><ProxyAccountPools workspace={workspace}/></SectionGroup>
   <SectionGroup title={proxyCopy.apiKeyLabel}><div className="proxyConnectionDetails">        <article className="proxyDetailCard">
           <div className="proxyDetailHeader">
             <span className="proxyLabel">{proxyCopy.apiKeyLabel}</span>

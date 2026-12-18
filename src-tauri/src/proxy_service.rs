@@ -153,8 +153,10 @@ use tauri::AppHandle;
 use crate::app_paths;
 use crate::auth::extract_auth;
 use crate::auth::refresh_chatgpt_auth_tokens;
+use crate::models::normalize_api_proxy_five_hour_min_remaining_percent;
 use crate::models::normalize_api_proxy_sequential_five_hour_limit_percent;
 use crate::models::AccountSourceKind;
+use crate::models::ApiProxyAccountPool;
 use crate::models::ApiProxyKey;
 use crate::models::ApiProxyKeyUsageLogEntry;
 use crate::models::ApiProxyLoadBalanceMode;
@@ -253,11 +255,14 @@ const API_PROXY_REASONING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const API_PROXY_SERVICE_TIERS: &[&str] = &["auto", "default", "fast", "flex"];
 const MAX_PROXY_SESSION_AFFINITY_ENTRIES: usize = 512;
+const CONCURRENT_SESSION_ACTIVE_WINDOW_SECS: i64 = 10 * 60;
+const PROXY_POOL_OVERRIDE_HEADERS: &[&str] = &["x-codex-tools-pool", "x-codex-tools-group"];
 const SESSION_AFFINITY_HEADERS: &[&str] = &[
     "x-codex-tools-session",
     "x-codex-session-id",
     "session_id",
     "session-id",
+    "thread-id",
     "x-client-request-id",
     "openai-conversation-id",
 ];
@@ -268,6 +273,8 @@ const SESSION_AFFINITY_PAYLOAD_KEYS: &[&str] = &[
     "conversationId",
     "thread_id",
     "threadId",
+    "prompt_cache_key",
+    "promptCacheKey",
     "previous_response_id",
     "previousResponseId",
 ];
@@ -319,12 +326,23 @@ pub(crate) struct AccountHealthEntry {
     pub(crate) last_reason: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveFiveHourQuota {
+    pub(crate) used_percent: f64,
+    pub(crate) reset_at: Option<i64>,
+    pub(crate) observed_at: i64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ProxyAccountHealth {
     entries: HashMap<String, AccountHealthEntry>,
     failure_seq: u64,
     /// 记录上游签发的 `x-codex-turn-state` 归属哪个账号，禁止跨账号重放路由令牌。
     turn_state_owners: HashMap<String, (String, i64)>,
+    /// 从响应头或 SSE `codex.rate_limits` 零开销被动采集的实时 5h 已用比例。
+    live_five_hour_quotas: HashMap<String, LiveFiveHourQuota>,
+    /// 各账号当前在途上游请求数，用于多任务同毫秒并发到达时的防撞车分流。
+    in_flight_counts: HashMap<String, usize>,
 }
 
 /// 基于 `account_key + namespace + raw_value` 做确定性 UUID 派生：
@@ -458,6 +476,190 @@ impl ProxyAccountHealth {
             None => true,
         }
     }
+
+    pub(crate) fn record_live_five_hour_quota(
+        &mut self,
+        account_key: &str,
+        used_percent: f64,
+        reset_at: Option<i64>,
+        observed_at: i64,
+    ) {
+        if !used_percent.is_finite() {
+            return;
+        }
+        let clamped = used_percent.clamp(0.0, 100.0);
+        self.live_five_hour_quotas.insert(
+            account_key.to_string(),
+            LiveFiveHourQuota {
+                used_percent: clamped,
+                reset_at,
+                observed_at,
+            },
+        );
+    }
+
+    pub(crate) fn live_five_hour_quota(&self, account_key: &str) -> Option<LiveFiveHourQuota> {
+        self.live_five_hour_quotas.get(account_key).copied()
+    }
+
+    pub(crate) fn increment_in_flight(&mut self, account_key: &str) {
+        let count = self
+            .in_flight_counts
+            .entry(account_key.to_string())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    pub(crate) fn decrement_in_flight(&mut self, account_key: &str) {
+        if let Some(count) = self.in_flight_counts.get_mut(account_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.in_flight_counts.remove(account_key);
+            }
+        }
+    }
+
+    pub(crate) fn in_flight_count(&self, account_key: &str) -> usize {
+        self.in_flight_counts.get(account_key).copied().unwrap_or(0)
+    }
+}
+
+struct InFlightAccountGuard {
+    health: Arc<std::sync::Mutex<ProxyAccountHealth>>,
+    account_key: String,
+}
+
+impl InFlightAccountGuard {
+    fn acquire(storage: &ProxyStorageContext, account_key: &str) -> Self {
+        let mut guard = storage
+            .account_health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.increment_in_flight(account_key);
+        Self {
+            health: storage.account_health.clone(),
+            account_key: account_key.to_string(),
+        }
+    }
+}
+
+impl Drop for InFlightAccountGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.decrement_in_flight(&self.account_key);
+    }
+}
+
+fn parse_live_five_hour_quota_from_headers(
+    headers: &HeaderMap,
+    now: i64,
+) -> Option<LiveFiveHourQuota> {
+    let used_raw = headers
+        .get("x-codex-primary-used-percent")
+        .and_then(|value| value.to_str().ok())?;
+    let used_percent = used_raw.trim().parse::<f64>().ok()?;
+    if !used_percent.is_finite() {
+        return None;
+    }
+    let reset_at = headers
+        .get("x-codex-primary-reset-at")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .or_else(|| {
+            headers
+                .get("x-codex-primary-reset-after-seconds")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                .filter(|&secs| secs > 0)
+                .map(|secs| now.saturating_add(secs))
+        });
+    Some(LiveFiveHourQuota {
+        used_percent: used_percent.clamp(0.0, 100.0),
+        reset_at,
+        observed_at: now,
+    })
+}
+
+pub(super) fn parse_live_five_hour_quota_from_sse_event(
+    event: &SseEvent,
+    now: i64,
+) -> Option<LiveFiveHourQuota> {
+    let parsed = serde_json::from_str::<Value>(&event.data).ok()?;
+    let event_type = sse_event_type_name(event, Some(&parsed));
+    if !matches!(event_type, "codex.rate_limits" | "rate_limits") {
+        return None;
+    }
+    let primary = parsed
+        .pointer("/rate_limits/primary")
+        .or_else(|| parsed.pointer("/primary"))?;
+    let used_percent = primary.get("used_percent").and_then(Value::as_f64)?;
+    if !used_percent.is_finite() {
+        return None;
+    }
+    let reset_at = primary
+        .get("resets_at")
+        .or_else(|| primary.get("reset_at"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            primary
+                .get("reset_after_seconds")
+                .and_then(Value::as_i64)
+                .filter(|&secs| secs > 0)
+                .map(|secs| now.saturating_add(secs))
+        });
+    Some(LiveFiveHourQuota {
+        used_percent: used_percent.clamp(0.0, 100.0),
+        reset_at,
+        observed_at: now,
+    })
+}
+
+fn record_proxy_live_quota_from_headers(
+    storage: &ProxyStorageContext,
+    headers: &HeaderMap,
+    account_key: &str,
+) {
+    let now = now_unix_seconds();
+    let Some(quota) = parse_live_five_hour_quota_from_headers(headers, now) else {
+        return;
+    };
+    let mut guard = storage
+        .account_health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.record_live_five_hour_quota(
+        account_key,
+        quota.used_percent,
+        quota.reset_at,
+        quota.observed_at,
+    );
+}
+
+pub(super) fn record_proxy_live_quota_from_sse(
+    storage: &ProxyStorageContext,
+    account_key: Option<&str>,
+    event: &SseEvent,
+) {
+    let Some(account_key) = account_key else {
+        return;
+    };
+    let now = now_unix_seconds();
+    let Some(quota) = parse_live_five_hour_quota_from_sse_event(event, now) else {
+        return;
+    };
+    let mut guard = storage
+        .account_health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.record_live_five_hour_quota(
+        account_key,
+        quota.used_percent,
+        quota.reset_at,
+        quota.observed_at,
+    );
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1025,6 +1227,8 @@ struct ApiProxyUsageSeriesAccumulator {
 struct ProxyLoadBalanceConfig {
     mode: ApiProxyLoadBalanceMode,
     sequential_five_hour_limit_percent: f64,
+    five_hour_min_remaining_percent: f64,
+    concurrent_session_isolation: bool,
 }
 
 impl ProxyLoadBalanceConfig {
@@ -1035,6 +1239,10 @@ impl ProxyLoadBalanceConfig {
                 normalize_api_proxy_sequential_five_hour_limit_percent(
                     settings.api_proxy_sequential_five_hour_limit_percent,
                 ),
+            five_hour_min_remaining_percent: normalize_api_proxy_five_hour_min_remaining_percent(
+                settings.api_proxy_five_hour_min_remaining_percent,
+            ),
+            concurrent_session_isolation: settings.api_proxy_concurrent_session_isolation,
         }
     }
 }
@@ -1378,6 +1586,7 @@ pub(crate) async fn create_api_proxy_key_with_runtime(
             input.allowed_reasoning_efforts,
         ),
         allowed_service_tiers: sanitize_api_proxy_service_tiers(input.allowed_service_tiers),
+        account_pool_id: sanitize_api_proxy_account_pool_id(input.account_pool_id),
         created_at: now,
         updated_at: now,
     });
@@ -1424,6 +1633,9 @@ pub(crate) async fn update_api_proxy_key_with_runtime(
     }
     if let Some(service_tiers) = input.allowed_service_tiers {
         key.allowed_service_tiers = sanitize_api_proxy_service_tiers(service_tiers);
+    }
+    if let Some(account_pool_id) = input.account_pool_id {
+        key.account_pool_id = sanitize_api_proxy_account_pool_id(account_pool_id);
     }
     key.updated_at = now_unix_seconds();
     store.updated_at = key.updated_at;
@@ -3733,6 +3945,145 @@ fn request_session_affinity_key_from_map(
         .or_else(|| request_session_affinity_key_from_payload(&Value::Object(payload.clone())))
 }
 
+fn is_persistent_session_affinity_key(session_key: &str) -> bool {
+    !session_key.starts_with("header:x-client-request-id:")
+}
+
+fn request_parent_thread_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-codex-parent-thread-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(normalize_session_affinity_value)
+}
+
+fn resolve_effective_account_pool<'a>(
+    proxy_key: &ApiProxyKey,
+    headers: &HeaderMap,
+    pools: &'a [ApiProxyAccountPool],
+) -> Result<Option<&'a ApiProxyAccountPool>, String> {
+    if let Some(bound_pool_id) = proxy_key
+        .account_pool_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return pools
+            .iter()
+            .find(|pool| pool.id == bound_pool_id)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "平台 Key {} 绑定的账号分组已不存在，请在反代配置中重新选择分组。",
+                    proxy_key.label
+                )
+            });
+    }
+
+    let requested_pool = PROXY_POOL_OVERRIDE_HEADERS.iter().find_map(|name| {
+        headers
+            .get(*name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    });
+    if let Some(requested) = requested_pool {
+        return pools
+            .iter()
+            .find(|pool| pool.id == requested || pool.name.eq_ignore_ascii_case(requested))
+            .map(Some)
+            .ok_or_else(|| format!("请求的账号分组不存在: {requested}"));
+    }
+
+    Ok(None)
+}
+
+fn scoped_session_affinity_storage_key(pool_scope: &str, raw_session_key: &str) -> String {
+    if pool_scope == "global" {
+        raw_session_key.to_string()
+    } else {
+        format!("pool:{pool_scope}|{raw_session_key}")
+    }
+}
+
+fn lookup_bound_session_account_key(
+    snapshot: &ApiProxyRuntimeSnapshot,
+    pool_scope: &str,
+    raw_session_key: Option<&str>,
+    parent_thread_id: Option<&str>,
+) -> Option<String> {
+    if let Some(session_key) = raw_session_key {
+        let scoped_key = scoped_session_affinity_storage_key(pool_scope, session_key);
+        if let Some(entry) = snapshot.sequential_session_affinity.get(&scoped_key) {
+            return Some(entry.account_key.clone());
+        }
+    }
+    if let Some(parent_id) = parent_thread_id {
+        for candidate_raw in [
+            format!("header:thread-id:{parent_id}"),
+            format!("header:session-id:{parent_id}"),
+            format!("header:session_id:{parent_id}"),
+            format!("payload:thread_id:{parent_id}"),
+            format!("payload:threadId:{parent_id}"),
+            format!("payload:session_id:{parent_id}"),
+            format!("payload:sessionId:{parent_id}"),
+        ] {
+            let scoped_key = scoped_session_affinity_storage_key(pool_scope, &candidate_raw);
+            if let Some(entry) = snapshot.sequential_session_affinity.get(&scoped_key) {
+                return Some(entry.account_key.clone());
+            }
+        }
+    }
+    None
+}
+
+fn collect_active_concurrent_session_counts(
+    snapshot: &ApiProxyRuntimeSnapshot,
+    pool_scope: &str,
+    exclude_session_key: Option<&str>,
+    health: Option<&ProxyAccountHealth>,
+    now: i64,
+) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let exclude_scoped =
+        exclude_session_key.map(|key| scoped_session_affinity_storage_key(pool_scope, key));
+    let pool_prefix = format!("pool:{pool_scope}|");
+
+    for (stored_key, entry) in &snapshot.sequential_session_affinity {
+        if now.saturating_sub(entry.updated_at) > CONCURRENT_SESSION_ACTIVE_WINDOW_SECS {
+            continue;
+        }
+        if exclude_scoped.as_deref() == Some(stored_key.as_str()) {
+            continue;
+        }
+        let raw_key = if pool_scope == "global" {
+            if stored_key.starts_with("pool:") {
+                continue;
+            }
+            stored_key.as_str()
+        } else {
+            let Some(stripped) = stored_key.strip_prefix(&pool_prefix) else {
+                continue;
+            };
+            stripped
+        };
+        if !is_persistent_session_affinity_key(raw_key) {
+            continue;
+        }
+        *counts.entry(entry.account_key.clone()).or_insert(0) += 1;
+    }
+
+    if let Some(health) = health {
+        for (account_key, &in_flight) in &health.in_flight_counts {
+            if in_flight > 0 {
+                let entry = counts.entry(account_key.clone()).or_insert(0);
+                *entry = (*entry).max(in_flight);
+            }
+        }
+    }
+
+    counts
+}
+
 fn normalize_session_affinity_value(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -5891,29 +6242,137 @@ async fn send_codex_request_over_candidates_with_exclusions(
             "No authorized account is available for proxying.",
         ));
     }
+    let resolved_pool = match resolve_effective_account_pool(
+        proxy_key,
+        headers,
+        &selection.settings.api_proxy_account_pools,
+    ) {
+        Ok(pool) => pool.cloned(),
+        Err(message) => {
+            update_proxy_error(context, Some(message.clone())).await;
+            return Err(json_error_response(StatusCode::BAD_REQUEST, &message));
+        }
+    };
+    let pool_scope = resolved_pool
+        .as_ref()
+        .map(|pool| pool.id.as_str())
+        .unwrap_or("global");
+    let scoped_candidates = if let Some(pool) = resolved_pool.as_ref() {
+        let allowed_keys: HashSet<&str> = pool.account_keys.iter().map(String::as_str).collect();
+        let filtered: Vec<ProxyCandidate> = selection
+            .candidates
+            .into_iter()
+            .filter(|candidate| allowed_keys.contains(candidate.account_key.as_str()))
+            .collect();
+        if filtered.is_empty() {
+            let message = format!("账号分组「{}」内暂无已启用的可用代理账号。", pool.name);
+            update_proxy_error(context, Some(message.clone())).await;
+            return Err(json_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &message,
+            ));
+        }
+        filtered
+    } else {
+        selection.candidates
+    };
+
     let load_balance = selection.load_balance;
-    let current_sequential_account_key = sequential_account_key_for_request(
-        current_sequential_proxy_account_key(context, session_affinity_key).await,
-        selection.persisted_sequential_account_key,
-    );
+    let parent_thread_id = request_parent_thread_id_from_headers(headers);
     let now = now_unix_seconds();
-    let candidates = {
+    let (bound_session_account_key, fallback_sequential_account_key, active_session_counts) = {
+        let snapshot = context.shared.lock().await;
+        let bound = lookup_bound_session_account_key(
+            &snapshot,
+            pool_scope,
+            session_affinity_key,
+            parent_thread_id.as_deref(),
+        );
+        let fallback = if pool_scope == "global" {
+            sequential_account_key_for_request(
+                snapshot.sequential_account_key.clone(),
+                selection.persisted_sequential_account_key.clone(),
+            )
+        } else {
+            snapshot
+                .scoped_sequential_account_keys
+                .get(pool_scope)
+                .cloned()
+        };
         let health = context
             .storage
             .account_health
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        order_proxy_candidates_for_request_with_health(
-            selection.candidates,
-            load_balance,
-            current_sequential_account_key.as_deref(),
+        let active_counts = collect_active_concurrent_session_counts(
+            &snapshot,
+            pool_scope,
+            session_affinity_key,
             Some(&health),
             now,
-        )
+        );
+        (bound, fallback, active_counts)
+    };
+
+    let is_new_persistent_session = bound_session_account_key.is_none()
+        && session_affinity_key.is_some_and(is_persistent_session_affinity_key);
+    let prefer_idle_for_new_session =
+        is_new_persistent_session && load_balance.concurrent_session_isolation;
+
+    let (candidates, blocked_all_by_min_remaining) = {
+        let health = context
+            .storage
+            .account_health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before_floor_count = scoped_candidates.len();
+        let after_floor: Vec<ProxyCandidate> = if load_balance.five_hour_min_remaining_percent > 0.0
+        {
+            scoped_candidates
+                .into_iter()
+                .filter(|candidate| {
+                    is_above_five_hour_min_remaining(
+                        candidate,
+                        load_balance.five_hour_min_remaining_percent,
+                        Some(&health),
+                        now,
+                    )
+                })
+                .collect()
+        } else {
+            scoped_candidates
+        };
+        if before_floor_count > 0 && after_floor.is_empty() {
+            (Vec::new(), true)
+        } else {
+            let ordered = order_proxy_candidates_for_request_with_context(
+                after_floor,
+                load_balance,
+                bound_session_account_key.as_deref(),
+                fallback_sequential_account_key.as_deref(),
+                prefer_idle_for_new_session,
+                Some(&active_session_counts),
+                Some(&health),
+                now,
+            );
+            (ordered, false)
+        }
+    };
+    if blocked_all_by_min_remaining {
+        let min_pct = load_balance.five_hour_min_remaining_percent.round() as i64;
+        let message = format!(
+            "当前可用账号的 5 小时剩余额度均低于保护阈值 {min_pct}%，已暂停调度新请求。"
+        );
+        update_proxy_error(context, Some(message.clone())).await;
+        return Err(json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &message,
+        ));
     }
-    .into_iter()
-    .filter(|candidate| !excluded_account_keys.contains(&candidate.account_key))
-    .collect::<Vec<_>>();
+    let candidates = candidates
+        .into_iter()
+        .filter(|candidate| !excluded_account_keys.contains(&candidate.account_key))
+        .collect::<Vec<_>>();
     if candidates.is_empty() {
         return Err(json_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -5950,6 +6409,7 @@ async fn send_codex_request_over_candidates_with_exclusions(
             })
         };
 
+        let _in_flight_guard = InFlightAccountGuard::acquire(&context.storage, &candidate.account_key);
         loop {
             log_proxy_request_route_for_account(route, &candidate.account_key);
             let upstream = match forward_codex_request_with_candidate(
@@ -5971,6 +6431,13 @@ async fn send_codex_request_over_candidates_with_exclusions(
 
             let status = upstream.status();
             log_proxy_response_route(route, &candidate.account_key, status);
+            if matches!(&candidate.source_kind, AccountSourceKind::Chatgpt) {
+                record_proxy_live_quota_from_headers(
+                    &context.storage,
+                    upstream.headers(),
+                    &candidate.account_key,
+                );
+            }
             if status.is_success() {
                 let resolved_endpoint = endpoint.for_candidate(&candidate);
                 let should_preflight_sse = matches!(
@@ -6075,8 +6542,9 @@ async fn send_codex_request_over_candidates_with_exclusions(
                 }
                 record_api_proxy_call_success(context, proxy_key, route, payload).await;
                 if matches!(load_balance.mode, ApiProxyLoadBalanceMode::Sequential) {
-                    bind_sequential_session_proxy_account(
+                    bind_sequential_session_proxy_account_in_scope(
                         context,
+                        pool_scope,
                         session_affinity_key,
                         &candidate.account_key,
                     )
@@ -7162,10 +7630,36 @@ fn order_proxy_candidates_for_request_with_health(
     health: Option<&ProxyAccountHealth>,
     now: i64,
 ) -> Vec<ProxyCandidate> {
+    order_proxy_candidates_for_request_with_context(
+        candidates,
+        load_balance,
+        None,
+        current_sequential_account_key,
+        false,
+        None,
+        health,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn order_proxy_candidates_for_request_with_context(
+    candidates: Vec<ProxyCandidate>,
+    load_balance: ProxyLoadBalanceConfig,
+    bound_session_account_key: Option<&str>,
+    fallback_sequential_account_key: Option<&str>,
+    prefer_idle_for_new_session: bool,
+    active_session_counts: Option<&HashMap<String, usize>>,
+    health: Option<&ProxyAccountHealth>,
+    now: i64,
+) -> Vec<ProxyCandidate> {
     let mut ordered = order_proxy_candidates_core(
         candidates,
         load_balance,
-        current_sequential_account_key,
+        bound_session_account_key,
+        fallback_sequential_account_key,
+        prefer_idle_for_new_session,
+        active_session_counts,
         health,
         now,
     );
@@ -7174,10 +7668,14 @@ fn order_proxy_candidates_for_request_with_health(
     ordered
 }
 
+#[allow(clippy::too_many_arguments)]
 fn order_proxy_candidates_core(
     mut candidates: Vec<ProxyCandidate>,
     load_balance: ProxyLoadBalanceConfig,
-    current_sequential_account_key: Option<&str>,
+    bound_session_account_key: Option<&str>,
+    fallback_sequential_account_key: Option<&str>,
+    prefer_idle_for_new_session: bool,
+    active_session_counts: Option<&HashMap<String, usize>>,
     health: Option<&ProxyAccountHealth>,
     now: i64,
 ) -> Vec<ProxyCandidate> {
@@ -7191,7 +7689,76 @@ fn order_proxy_candidates_core(
         return candidates;
     }
 
-    let Some(current_key) = current_sequential_account_key else {
+    // 并发新会话防撞车分流：
+    // 仅当当前是“未绑定过的新持久会话”且有其他活跃并发任务占用了首选账号时，
+    // 按“活跃并发任务数升序 -> 额度健康度稳定顺序”分派到空闲账号；
+    // 单任务（无并发占用）时仍 100% 复用原主账号，绝不多唤醒多余账号。
+    if prefer_idle_for_new_session {
+        if let Some(active_counts) = active_session_counts {
+            let primary_occupied = fallback_sequential_account_key
+                .and_then(|key| active_counts.get(key).copied())
+                .unwrap_or(0)
+                > 0
+                || candidates
+                    .first()
+                    .and_then(|first| active_counts.get(&first.account_key).copied())
+                    .unwrap_or(0)
+                    > 0;
+            if primary_occupied {
+                candidates.sort_by(|left, right| {
+                    let left_under = is_under_sequential_limit_with_health(
+                        left,
+                        load_balance.sequential_five_hour_limit_percent,
+                        health,
+                        now,
+                    );
+                    let right_under = is_under_sequential_limit_with_health(
+                        right,
+                        load_balance.sequential_five_hour_limit_percent,
+                        health,
+                        now,
+                    );
+                    let left_tier = if !left.auth_refresh_blocked
+                        && !is_candidate_fingerprint_deprioritized(left)
+                        && health
+                            .and_then(|h| h.active_cooldown_until(&left.account_key, now))
+                            .is_none()
+                        && left_under
+                    {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    let right_tier = if !right.auth_refresh_blocked
+                        && !is_candidate_fingerprint_deprioritized(right)
+                        && health
+                            .and_then(|h| h.active_cooldown_until(&right.account_key, now))
+                            .is_none()
+                        && right_under
+                    {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    let left_active = active_counts
+                        .get(&left.account_key)
+                        .copied()
+                        .unwrap_or(0);
+                    let right_active = active_counts
+                        .get(&right.account_key)
+                        .copied()
+                        .unwrap_or(0);
+                    left_tier
+                        .cmp(&right_tier)
+                        .then_with(|| left_active.cmp(&right_active))
+                        .then_with(|| compare_proxy_candidates(left, right))
+                });
+                return candidates;
+            }
+        }
+    }
+
+    let Some(current_key) = bound_session_account_key.or(fallback_sequential_account_key) else {
         return candidates;
     };
 
@@ -7243,7 +7810,7 @@ fn can_reuse_sequential_candidate(
         && health
             .and_then(|h| h.active_cooldown_until(&candidate.account_key, now))
             .is_none()
-        && is_under_sequential_limit(candidate, limit_percent)
+        && is_under_sequential_limit_with_health(candidate, limit_percent, health, now)
 }
 
 fn compare_sequential_switch_candidates(
@@ -7287,15 +7854,73 @@ fn sequential_switch_rank(
     if candidate.account_key == current_key {
         return 2;
     }
-    if is_under_sequential_limit(candidate, limit_percent) {
+    if is_under_sequential_limit_with_health(candidate, limit_percent, health, now) {
         0
     } else {
         1
     }
 }
 
-fn is_under_sequential_limit(candidate: &ProxyCandidate, limit_percent: f64) -> bool {
-    five_hour_used_percent(candidate)
+fn effective_five_hour_used_percent(
+    candidate: &ProxyCandidate,
+    health: Option<&ProxyAccountHealth>,
+    now: i64,
+) -> Option<f64> {
+    let stored = candidate.usage.as_ref().and_then(|usage| {
+        let window = usage.five_hour.as_ref()?;
+        let used = finite_used_percent(window)?;
+        Some((used, window.reset_at, usage.fetched_at))
+    });
+    let live = health
+        .and_then(|h| h.live_five_hour_quota(&candidate.account_key))
+        .map(|q| (q.used_percent, q.reset_at, q.observed_at));
+
+    let chosen = match (stored, live) {
+        (Some(s), Some(l)) => {
+            if l.2 >= s.2 {
+                Some(l)
+            } else {
+                Some(s)
+            }
+        }
+        (Some(s), None) => Some(s),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }?;
+
+    if let Some(reset_at) = chosen.1 {
+        if reset_at > 0 && reset_at <= now {
+            return Some(0.0);
+        }
+    }
+    Some(chosen.0.clamp(0.0, 100.0))
+}
+
+fn is_above_five_hour_min_remaining(
+    candidate: &ProxyCandidate,
+    min_remaining_percent: f64,
+    health: Option<&ProxyAccountHealth>,
+    now: i64,
+) -> bool {
+    if min_remaining_percent <= 0.0 {
+        return true;
+    }
+    match effective_five_hour_used_percent(candidate, health, now) {
+        Some(used_percent) => {
+            let remaining = (100.0 - used_percent).clamp(0.0, 100.0);
+            remaining + 1e-6 >= min_remaining_percent
+        }
+        None => true,
+    }
+}
+
+fn is_under_sequential_limit_with_health(
+    candidate: &ProxyCandidate,
+    limit_percent: f64,
+    health: Option<&ProxyAccountHealth>,
+    now: i64,
+) -> bool {
+    effective_five_hour_used_percent(candidate, health, now)
         .map(|used_percent| used_percent < limit_percent)
         .unwrap_or(true)
 }
@@ -7355,14 +7980,6 @@ fn is_free_plan(plan_type: &Option<String>) -> bool {
         .as_deref()
         .map(|value| value.eq_ignore_ascii_case("free"))
         .unwrap_or(false)
-}
-
-fn five_hour_used_percent(candidate: &ProxyCandidate) -> Option<f64> {
-    candidate
-        .usage
-        .as_ref()
-        .and_then(|usage| usage.five_hour.as_ref())
-        .and_then(finite_used_percent)
 }
 
 fn usage_window_used_percent(window: Option<&UsageWindow>) -> f64 {
@@ -8003,6 +8620,7 @@ fn normalize_api_proxy_key_store(store: &mut ApiProxyKeyStore) {
         key.allowed_reasoning_efforts =
             sanitize_api_proxy_reasoning_efforts(key.allowed_reasoning_efforts);
         key.allowed_service_tiers = sanitize_api_proxy_service_tiers(key.allowed_service_tiers);
+        key.account_pool_id = sanitize_api_proxy_account_pool_id(key.account_pool_id);
 
         seen_ids.insert(key.id.clone());
         seen_keys.insert(key.key.clone());
@@ -8016,6 +8634,12 @@ fn normalize_api_proxy_key_store(store: &mut ApiProxyKeyStore) {
     store.keys = normalized;
 }
 
+fn sanitize_api_proxy_account_pool_id(pool_id: Option<String>) -> Option<String> {
+    pool_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 fn default_api_proxy_key(now: i64, key: Option<String>) -> ApiProxyKey {
     ApiProxyKey {
         id: uuid::Uuid::new_v4().to_string(),
@@ -8025,6 +8649,7 @@ fn default_api_proxy_key(now: i64, key: Option<String>) -> ApiProxyKey {
         allowed_models: Vec::new(),
         allowed_reasoning_efforts: Vec::new(),
         allowed_service_tiers: Vec::new(),
+        account_pool_id: None,
         created_at: now,
         updated_at: now,
     }
@@ -11035,23 +11660,13 @@ fn json_error_response(status: StatusCode, message: &str) -> Response<Body> {
 }
 
 async fn update_proxy_target(context: &ProxyContext, candidate: &ProxyCandidate) {
-    {
-        let mut snapshot = context.shared.lock().await;
-        snapshot.active_account_key = Some(candidate.account_key.clone());
-        snapshot.active_account_id = Some(candidate.account_id.clone());
-        snapshot.active_account_label = Some(match &candidate.source_kind {
-            AccountSourceKind::Chatgpt => format!("ChatGPT · {}", candidate.label),
-            AccountSourceKind::Relay => format!("API · {}", candidate.label),
-        });
-        snapshot.sequential_account_key = Some(candidate.account_key.clone());
-    }
-
-    if let Err(error) =
-        persist_sequential_proxy_account_key_if_enabled(&context.storage, &candidate.account_key)
-            .await
-    {
-        log::warn!("持久化 API 反代逐个模式账号失败: {error}");
-    }
+    let mut snapshot = context.shared.lock().await;
+    snapshot.active_account_key = Some(candidate.account_key.clone());
+    snapshot.active_account_id = Some(candidate.account_id.clone());
+    snapshot.active_account_label = Some(match &candidate.source_kind {
+        AccountSourceKind::Chatgpt => format!("ChatGPT · {}", candidate.label),
+        AccountSourceKind::Relay => format!("API · {}", candidate.label),
+    });
 }
 
 async fn persist_sequential_proxy_account_key_if_enabled(
@@ -11077,14 +11692,7 @@ async fn persist_sequential_proxy_account_key_if_enabled(
     save_store_to_path(&path, &store)
 }
 
-async fn current_sequential_proxy_account_key(
-    context: &ProxyContext,
-    session_affinity_key: Option<&str>,
-) -> Option<String> {
-    let snapshot = context.shared.lock().await;
-    sequential_runtime_account_key(&snapshot, session_affinity_key)
-}
-
+#[cfg(test)]
 fn sequential_runtime_account_key(
     snapshot: &ApiProxyRuntimeSnapshot,
     session_affinity_key: Option<&str>,
@@ -11098,29 +11706,46 @@ fn sequential_runtime_account_key(
     }
 }
 
-async fn bind_sequential_session_proxy_account(
+async fn bind_sequential_session_proxy_account_in_scope(
     context: &ProxyContext,
+    pool_scope: &str,
     session_affinity_key: Option<&str>,
     account_key: &str,
 ) {
-    let Some(session_key) = session_affinity_key else {
-        return;
-    };
-
-    let mut snapshot = context.shared.lock().await;
-    if !snapshot
-        .sequential_session_affinity
-        .contains_key(session_key)
     {
-        prune_proxy_session_affinity_if_needed(&mut snapshot);
+        let mut snapshot = context.shared.lock().await;
+        if pool_scope == "global" {
+            snapshot.sequential_account_key = Some(account_key.to_string());
+        } else {
+            snapshot
+                .scoped_sequential_account_keys
+                .insert(pool_scope.to_string(), account_key.to_string());
+        }
+        if let Some(session_key) = session_affinity_key {
+            let storage_key = scoped_session_affinity_storage_key(pool_scope, session_key);
+            if !snapshot
+                .sequential_session_affinity
+                .contains_key(&storage_key)
+            {
+                prune_proxy_session_affinity_if_needed(&mut snapshot);
+            }
+            snapshot.sequential_session_affinity.insert(
+                storage_key,
+                ApiProxySessionAffinity {
+                    account_key: account_key.to_string(),
+                    updated_at: now_unix_seconds(),
+                },
+            );
+        }
     }
-    snapshot.sequential_session_affinity.insert(
-        session_key.to_string(),
-        ApiProxySessionAffinity {
-            account_key: account_key.to_string(),
-            updated_at: now_unix_seconds(),
-        },
-    );
+
+    if pool_scope == "global" {
+        if let Err(error) =
+            persist_sequential_proxy_account_key_if_enabled(&context.storage, account_key).await
+        {
+            log::warn!("持久化 API 反代逐个模式账号失败: {error}");
+        }
+    }
 }
 
 fn prune_proxy_session_affinity_if_needed(snapshot: &mut ApiProxyRuntimeSnapshot) {
@@ -11550,6 +12175,8 @@ mod tests {
         ProxyLoadBalanceConfig {
             mode,
             sequential_five_hour_limit_percent: sequential_limit,
+            five_hour_min_remaining_percent: 0.0,
+            concurrent_session_isolation: true,
         }
     }
 
@@ -11590,6 +12217,7 @@ mod tests {
             allowed_models: allowed_models.into_iter().map(str::to_string).collect(),
             allowed_reasoning_efforts: reasoning.into_iter().map(str::to_string).collect(),
             allowed_service_tiers: service_tiers.into_iter().map(str::to_string).collect(),
+            account_pool_id: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -12179,6 +12807,7 @@ mod tests {
                 allowed_models: vec!["gpt-5.5".to_string(), "unknown-model".to_string()],
                 allowed_reasoning_efforts: vec!["high".to_string(), "invalid".to_string()],
                 allowed_service_tiers: vec!["priority".to_string(), "invalid".to_string()],
+                account_pool_id: None,
             },
         )
         .await
@@ -12209,6 +12838,7 @@ mod tests {
                 allowed_models: Some(vec!["gpt-5.4".to_string()]),
                 allowed_reasoning_efforts: Some(vec!["low".to_string()]),
                 allowed_service_tiers: Some(vec!["flex".to_string()]),
+                account_pool_id: None,
             },
         )
         .await
@@ -14909,6 +15539,8 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
             ProxyLoadBalanceConfig {
                 mode: ApiProxyLoadBalanceMode::Sequential,
                 sequential_five_hour_limit_percent: 80.0,
+                five_hour_min_remaining_percent: 0.0,
+                concurrent_session_isolation: true,
             },
             Some(key_a),
         );
@@ -15320,6 +15952,7 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
             allowed_models: Vec::new(),
             allowed_reasoning_efforts: Vec::new(),
             allowed_service_tiers: Vec::new(),
+            account_pool_id: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -15734,6 +16367,7 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
             allowed_models: Vec::new(),
             allowed_reasoning_efforts: Vec::new(),
             allowed_service_tiers: Vec::new(),
+            account_pool_id: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -15775,5 +16409,252 @@ data: {"type":"response.completed","response":{"id":"resp_123","created_at":1,"m
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn five_hour_min_remaining_guard_uses_live_quota_and_resets_expired_windows() {
+        let mut health = ProxyAccountHealth::default();
+        let now = 20_000;
+
+        // Stored 5h used = 92% -> remaining 8% < 10% floor -> blocked.
+        let mut low_acc = proxy_candidate("low", "acc-low", Some(10.0), Some(92.0), false);
+        low_acc.usage.as_mut().unwrap().fetched_at = 19_000;
+        assert!(!super::is_above_five_hour_min_remaining(
+            &low_acc,
+            10.0,
+            Some(&health),
+            now
+        ));
+
+        // Exactly at floor: stored used = 90% -> remaining 10% >= 10% -> allowed.
+        let mut exact_acc = proxy_candidate("exact", "acc-exact", Some(10.0), Some(90.0), false);
+        exact_acc.usage.as_mut().unwrap().fetched_at = 19_000;
+        assert!(super::is_above_five_hour_min_remaining(
+            &exact_acc,
+            10.0,
+            Some(&health),
+            now
+        ));
+
+        // Live header quota overrides older stored 50% usage immediately (93% used -> 7% remaining -> blocked).
+        let mut live_headers = HeaderMap::new();
+        live_headers.insert("x-codex-primary-used-percent", HeaderValue::from_static("93.5"));
+        live_headers.insert(
+            "x-codex-primary-reset-at",
+            HeaderValue::from_static("25000"),
+        );
+        let parsed_hdr = super::parse_live_five_hour_quota_from_headers(&live_headers, now).unwrap();
+        health.record_live_five_hour_quota(
+            "acc-exact",
+            parsed_hdr.used_percent,
+            parsed_hdr.reset_at,
+            parsed_hdr.observed_at,
+        );
+        assert!(!super::is_above_five_hour_min_remaining(
+            &exact_acc,
+            10.0,
+            Some(&health),
+            now
+        ));
+
+        // Once reset_at passes (now = 26_000 > 25_000), window has reset -> remaining 100% -> allowed again.
+        assert!(super::is_above_five_hour_min_remaining(
+            &exact_acc,
+            10.0,
+            Some(&health),
+            26_000
+        ));
+
+        // SSE codex.rate_limits event also parses cleanly.
+        let sse = SseEvent {
+            event: Some("codex.rate_limits".into()),
+            data: json!({
+                "type": "codex.rate_limits",
+                "rate_limits": { "primary": { "used_percent": 95.0, "resets_at": 30_000 } }
+            })
+            .to_string(),
+        };
+        let parsed_sse = super::parse_live_five_hour_quota_from_sse_event(&sse, now).unwrap();
+        assert_eq!(parsed_sse.used_percent, 95.0);
+        assert_eq!(parsed_sse.reset_at, Some(30_000));
+
+        // Relay account without a 5h window is not blocked by the 5h floor.
+        let mut relay = proxy_candidate("relay", "acc-relay", None, None, false);
+        relay.source_kind = AccountSourceKind::Relay;
+        assert!(super::is_above_five_hour_min_remaining(
+            &relay,
+            10.0,
+            Some(&health),
+            now
+        ));
+    }
+
+    #[test]
+    fn account_pool_resolution_enforces_key_lock_and_allows_header_routing() {
+        let pools = vec![
+            crate::models::ApiProxyAccountPool {
+                id: "pool-a".into(),
+                name: "Group A".into(),
+                account_keys: vec!["a1".into(), "a2".into()],
+            },
+            crate::models::ApiProxyAccountPool {
+                id: "pool-b".into(),
+                name: "Group B".into(),
+                account_keys: vec!["b1".into()],
+            },
+        ];
+
+        // Restricted key locked to pool-a ignores client header attempting to jump to pool-b.
+        let locked_key = ApiProxyKey {
+            account_pool_id: Some("pool-a".into()),
+            ..ApiProxyKey::default()
+        };
+        let mut override_headers = HeaderMap::new();
+        override_headers.insert("x-codex-tools-pool", HeaderValue::from_static("Group B"));
+        let resolved =
+            super::resolve_effective_account_pool(&locked_key, &override_headers, &pools).unwrap();
+        assert_eq!(resolved.map(|p| p.id.as_str()), Some("pool-a"));
+
+        // Deleted pool fails closed instead of leaking to global accounts.
+        let missing_pool_key = ApiProxyKey {
+            account_pool_id: Some("deleted-pool".into()),
+            ..ApiProxyKey::default()
+        };
+        assert!(super::resolve_effective_account_pool(
+            &missing_pool_key,
+            &HeaderMap::new(),
+            &pools
+        )
+        .is_err());
+
+        // Unrestricted key can route dynamically by pool name via x-codex-tools-pool.
+        let open_key = ApiProxyKey::default();
+        let resolved_open =
+            super::resolve_effective_account_pool(&open_key, &override_headers, &pools).unwrap();
+        assert_eq!(resolved_open.map(|p| p.id.as_str()), Some("pool-b"));
+        assert!(super::resolve_effective_account_pool(&open_key, &HeaderMap::new(), &pools)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn concurrent_session_isolation_spreads_parallel_tasks_and_inherits_parent_subagent() {
+        let candidates = vec![
+            proxy_candidate("acc1", "acc1", Some(10.0), Some(10.0), false),
+            proxy_candidate("acc2", "acc2", Some(12.0), Some(10.0), false),
+            proxy_candidate("acc3", "acc3", Some(14.0), Some(10.0), false),
+            proxy_candidate("acc4", "acc4", Some(16.0), Some(10.0), false),
+        ];
+        let lb = ProxyLoadBalanceConfig {
+            mode: ApiProxyLoadBalanceMode::Sequential,
+            sequential_five_hour_limit_percent: 80.0,
+            five_hour_min_remaining_percent: 10.0,
+            concurrent_session_isolation: true,
+        };
+        let now = 50_000;
+        let mut snapshot = ApiProxyRuntimeSnapshot {
+            sequential_account_key: Some("acc1".into()),
+            ..ApiProxyRuntimeSnapshot::default()
+        };
+        let health = ProxyAccountHealth::default();
+
+        // Launch 4 concurrent distinct tasks: they should spread onto acc1, acc2, acc3, acc4!
+        let mut assigned = Vec::new();
+        for task_idx in 1..=4 {
+            let session_key = format!("header:session-id:task-{task_idx}");
+            let bound = super::lookup_bound_session_account_key(
+                &snapshot,
+                "global",
+                Some(&session_key),
+                None,
+            );
+            assert!(bound.is_none());
+            let active = super::collect_active_concurrent_session_counts(
+                &snapshot,
+                "global",
+                Some(&session_key),
+                Some(&health),
+                now,
+            );
+            let ordered = super::order_proxy_candidates_for_request_with_context(
+                candidates.clone(),
+                lb,
+                None,
+                snapshot.sequential_account_key.as_deref(),
+                true,
+                Some(&active),
+                Some(&health),
+                now,
+            );
+            let picked = ordered[0].account_key.clone();
+            snapshot.sequential_session_affinity.insert(
+                session_key,
+                ApiProxySessionAffinity {
+                    account_key: picked.clone(),
+                    updated_at: now,
+                },
+            );
+            assigned.push(picked);
+        }
+        assert_eq!(assigned, vec!["acc1", "acc2", "acc3", "acc4"]);
+
+        // Existing session-2 sticks to acc2 on subsequent turns (Prompt Cache preserved).
+        let bound_t2 = super::lookup_bound_session_account_key(
+            &snapshot,
+            "global",
+            Some("header:session-id:task-2"),
+            None,
+        );
+        assert_eq!(bound_t2.as_deref(), Some("acc2"));
+        let ordered_t2 = super::order_proxy_candidates_for_request_with_context(
+            candidates.clone(),
+            lb,
+            bound_t2.as_deref(),
+            Some("acc1"),
+            false,
+            None,
+            Some(&health),
+            now + 5,
+        );
+        assert_eq!(ordered_t2[0].account_key, "acc2");
+
+        // Subagent child with x-codex-parent-thread-id = task-1 inherits acc1 instead of waking acc5.
+        let inherited = super::lookup_bound_session_account_key(
+            &snapshot,
+            "global",
+            Some("header:thread-id:child-subagent-1"),
+            Some("task-1"),
+        );
+        assert_eq!(inherited.as_deref(), Some("acc1"));
+
+        // Per-request x-client-request-id is NOT treated as occupying an account for 10 minutes.
+        assert!(!super::is_persistent_session_affinity_key(
+            "header:x-client-request-id:req-uuid-1"
+        ));
+        assert!(super::is_persistent_session_affinity_key(
+            "header:session-id:task-1"
+        ));
+
+        // After 15 minutes of inactivity, all concurrent tasks expired -> single new task reuses primary acc1.
+        let later = now + 900;
+        let active_later = super::collect_active_concurrent_session_counts(
+            &snapshot,
+            "global",
+            Some("header:session-id:task-5"),
+            Some(&health),
+            later,
+        );
+        assert!(active_later.is_empty());
+        let ordered_later = super::order_proxy_candidates_for_request_with_context(
+            candidates,
+            lb,
+            None,
+            Some("acc1"),
+            true,
+            Some(&active_later),
+            Some(&health),
+            later,
+        );
+        assert_eq!(ordered_later[0].account_key, "acc1");
     }
 }

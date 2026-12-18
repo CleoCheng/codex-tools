@@ -16,12 +16,20 @@ export function ProxyView({ c }: { c: CodexController }) {
       apiProxyUsageExporting={c.apiProxyUsageExporting}
       cloudflaredStatus={c.cloudflaredStatus}
       accountCount={c.accounts.length}
+      accounts={c.accounts}
       autoStartEnabled={c.settings.autoStartApiProxy}
       savedPort={c.settings.apiProxyPort}
       loadBalanceMode={c.settings.apiProxyLoadBalanceMode}
       sequentialFiveHourLimitPercent={
         c.settings.apiProxySequentialFiveHourLimitPercent
       }
+      fiveHourMinRemainingPercent={
+        c.settings.apiProxyFiveHourMinRemainingPercent
+      }
+      concurrentSessionIsolation={
+        c.settings.apiProxyConcurrentSessionIsolation
+      }
+      accountPools={c.settings.apiProxyAccountPools}
       apiProxySupportedModels={c.apiProxySupportedModels}
       apiProxyDisabledModels={c.settings.apiProxyDisabledModels}
       remoteServers={c.settings.remoteServers}
@@ -79,6 +87,24 @@ export function ProxyView({ c }: { c: CodexController }) {
       onUpdateSequentialFiveHourLimitPercent={(percent) =>
         c.updateSettings(
           { apiProxySequentialFiveHourLimitPercent: percent },
+          { silent: true, keepInteractive: true },
+        )
+      }
+      onUpdateFiveHourMinRemainingPercent={(percent) =>
+        c.updateSettings(
+          { apiProxyFiveHourMinRemainingPercent: percent },
+          { silent: true, keepInteractive: true },
+        )
+      }
+      onUpdateConcurrentSessionIsolation={(enabled) =>
+        c.updateSettings(
+          { apiProxyConcurrentSessionIsolation: enabled },
+          { silent: true, keepInteractive: true },
+        )
+      }
+      onUpdateAccountPools={(pools) =>
+        c.updateSettings(
+          { apiProxyAccountPools: pools },
           { silent: true, keepInteractive: true },
         )
       }

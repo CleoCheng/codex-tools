@@ -48,6 +48,34 @@ export function GeneralSettings({
         uncheckedText={copy.settings.launchAtStartup.uncheckedText}
         disabled={savingSettings}
       />
+      <div className="settingRow">
+        <div className="settingMeta">
+          <strong>{copy.settings.windowCloseBehavior.label}</strong>
+          <span className="settingDescription">
+            {copy.settings.windowCloseBehavior.description}
+          </span>
+        </div>
+        <EditorMultiSelect
+          options={[
+            {
+              id: "minimizeToTray" as const,
+              label: copy.settings.windowCloseBehavior.minimizeToTray,
+            },
+            {
+              id: "exit" as const,
+              label: copy.settings.windowCloseBehavior.exit,
+            },
+          ]}
+          value={settings.windowCloseBehavior}
+          className="languagePicker"
+          ariaLabel={copy.settings.windowCloseBehavior.label}
+          placeholder={copy.settings.windowCloseBehavior.label}
+          disabled={savingSettings}
+          onChange={(behavior) =>
+            onUpdateSettings({ windowCloseBehavior: behavior })
+          }
+        />
+      </div>
     </div>
   );
 }

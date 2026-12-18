@@ -54,6 +54,7 @@ pub(crate) struct ApiProxyRuntimeSnapshot {
     pub(crate) active_account_id: Option<String>,
     pub(crate) active_account_label: Option<String>,
     pub(crate) sequential_account_key: Option<String>,
+    pub(crate) scoped_sequential_account_keys: HashMap<String, String>,
     pub(crate) sequential_session_affinity: HashMap<String, ApiProxySessionAffinity>,
     pub(crate) last_error: Option<String>,
 }

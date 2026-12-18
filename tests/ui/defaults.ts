@@ -30,6 +30,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   apiProxyLoadBalanceMode: "average",
   accountOrder: [],
   apiProxySequentialFiveHourLimitPercent: 80,
+  apiProxyFiveHourMinRemainingPercent: 0,
+  apiProxyConcurrentSessionIsolation: true,
+  apiProxyAccountPools: [],
   apiProxyDisabledModels: [],
   autoAccountWarmupEnabled: false,
   autoAccountWarmupScheduleEnabled: false,
@@ -46,6 +49,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   locale: "zh-CN",
   skippedUpdateVersion: null,
   autoSilentUpdate: true,
+  windowCloseBehavior: "minimizeToTray",
 };
 export const DEFAULT_API_PROXY_STATUS: ApiProxyStatus = {
   running: false,

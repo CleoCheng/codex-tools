@@ -1,4 +1,6 @@
 import type {
+  AccountSummary,
+  ApiProxyAccountPool,
   ApiProxyStatus,
   ApiProxyKey,
   ApiProxyKeyUsageLogEntry,
@@ -41,10 +43,14 @@ export type ApiProxyPanelProps = {
   apiProxyUsageExporting: boolean;
   cloudflaredStatus: CloudflaredStatus;
   accountCount: number;
+  accounts: AccountSummary[];
   autoStartEnabled: boolean;
   savedPort: number;
   loadBalanceMode: ApiProxyLoadBalanceMode;
   sequentialFiveHourLimitPercent: number;
+  fiveHourMinRemainingPercent: number;
+  concurrentSessionIsolation: boolean;
+  accountPools: ApiProxyAccountPool[];
   apiProxySupportedModels: string[];
   apiProxyDisabledModels: string[];
   remoteServers: RemoteServerConfig[];
@@ -88,6 +94,15 @@ export type ApiProxyPanelProps = {
   ) => Promise<void> | void;
   onUpdateSequentialFiveHourLimitPercent: (
     percent: number,
+  ) => Promise<void> | void;
+  onUpdateFiveHourMinRemainingPercent: (
+    percent: number,
+  ) => Promise<void> | void;
+  onUpdateConcurrentSessionIsolation: (
+    enabled: boolean,
+  ) => Promise<void> | void;
+  onUpdateAccountPools: (
+    pools: ApiProxyAccountPool[],
   ) => Promise<void> | void;
   onUpdateApiProxyDisabledModels: (models: string[]) => Promise<void> | void;
   onUpdateRemoteServers: (servers: RemoteServerConfig[]) => void;

@@ -2,6 +2,8 @@ use tauri::AppHandle;
 use tauri_plugin_autostart::ManagerExt as _;
 
 use crate::cli;
+use crate::models::normalize_api_proxy_account_pools;
+use crate::models::normalize_api_proxy_five_hour_min_remaining_percent;
 use crate::models::normalize_api_proxy_sequential_five_hour_limit_percent;
 use crate::models::normalize_fingerprint_fallback_models;
 use crate::models::normalize_fingerprint_probe_models;
@@ -42,6 +44,7 @@ pub(crate) async fn get_app_settings_internal(
     crate::fingerprint::sync_runtime_conservative_pacing(
         store.settings.fingerprint_conservative_pacing,
     );
+    crate::sync_runtime_window_close_behavior(store.settings.window_close_behavior);
     if warmup_ids != store.settings.auto_account_warmup_account_ids
         || probe_models != store.settings.fingerprint_probe_models
         || fallback_models != store.settings.fingerprint_fallback_models
@@ -174,6 +177,16 @@ pub(crate) async fn update_app_settings_internal(
             store.settings.api_proxy_sequential_five_hour_limit_percent =
                 normalize_api_proxy_sequential_five_hour_limit_percent(value);
         }
+        if let Some(value) = patch.api_proxy_five_hour_min_remaining_percent {
+            store.settings.api_proxy_five_hour_min_remaining_percent =
+                normalize_api_proxy_five_hour_min_remaining_percent(value);
+        }
+        if let Some(value) = patch.api_proxy_concurrent_session_isolation {
+            store.settings.api_proxy_concurrent_session_isolation = value;
+        }
+        if let Some(value) = patch.api_proxy_account_pools {
+            store.settings.api_proxy_account_pools = normalize_api_proxy_account_pools(value);
+        }
         if let Some(value) = patch.api_proxy_disabled_models {
             store.settings.api_proxy_disabled_models =
                 sanitize_api_proxy_disabled_models_for_settings(value);
@@ -216,6 +229,10 @@ pub(crate) async fn update_app_settings_internal(
         }
         if let Some(value) = patch.auto_silent_update {
             store.settings.auto_silent_update = value;
+        }
+        if let Some(value) = patch.window_close_behavior {
+            store.settings.window_close_behavior = value;
+            crate::sync_runtime_window_close_behavior(value);
         }
         let mut fallback_accounts_changed = false;
         if let Some(value) = patch.fingerprint_probe_models {

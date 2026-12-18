@@ -34,6 +34,84 @@ pub(crate) fn normalize_api_proxy_sequential_five_hour_limit_percent(value: f64)
     }
 }
 
+pub(crate) fn default_api_proxy_five_hour_min_remaining_percent() -> f64 {
+    0.0
+}
+
+pub(crate) fn normalize_api_proxy_five_hour_min_remaining_percent(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        default_api_proxy_five_hour_min_remaining_percent()
+    }
+}
+
+pub(crate) fn default_api_proxy_concurrent_session_isolation() -> bool {
+    true
+}
+
+pub(crate) fn default_window_close_behavior() -> WindowCloseBehavior {
+    WindowCloseBehavior::MinimizeToTray
+}
+
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WindowCloseBehavior {
+    #[default]
+    MinimizeToTray,
+    Exit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ApiProxyAccountPool {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) account_keys: Vec<String>,
+}
+
+pub(crate) fn normalize_api_proxy_account_pools(
+    pools: Vec<ApiProxyAccountPool>,
+) -> Vec<ApiProxyAccountPool> {
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut normalized = Vec::new();
+    for pool in pools {
+        let name = pool.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let mut id = pool.id.trim().to_string();
+        if id.is_empty() || !seen_ids.insert(id.clone()) {
+            id = uuid::Uuid::new_v4().to_string();
+            seen_ids.insert(id.clone());
+        }
+        let mut seen_accounts = std::collections::HashSet::new();
+        let mut account_keys = Vec::new();
+        for key in pool.account_keys {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() && seen_accounts.insert(trimmed.to_string()) {
+                account_keys.push(trimmed.to_string());
+            }
+        }
+        normalized.push(ApiProxyAccountPool {
+            id,
+            name,
+            account_keys,
+        });
+    }
+    normalized
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AccountsStore {
     #[serde(default = "default_store_version")]
@@ -422,6 +500,8 @@ pub(crate) struct ApiProxyKey {
     pub(crate) allowed_models: Vec<String>,
     pub(crate) allowed_reasoning_efforts: Vec<String>,
     pub(crate) allowed_service_tiers: Vec<String>,
+    #[serde(default)]
+    pub(crate) account_pool_id: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
 }
@@ -436,6 +516,7 @@ impl Default for ApiProxyKey {
             allowed_models: Vec::new(),
             allowed_reasoning_efforts: Vec::new(),
             allowed_service_tiers: Vec::new(),
+            account_pool_id: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -454,6 +535,8 @@ pub(crate) struct CreateApiProxyKeyInput {
     pub(crate) allowed_reasoning_efforts: Vec<String>,
     #[serde(default)]
     pub(crate) allowed_service_tiers: Vec<String>,
+    #[serde(default)]
+    pub(crate) account_pool_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -470,6 +553,8 @@ pub(crate) struct UpdateApiProxyKeyInput {
     pub(crate) allowed_reasoning_efforts: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) allowed_service_tiers: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub(crate) account_pool_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -824,6 +909,12 @@ pub(crate) struct AppSettings {
     pub(crate) reset_credit_requests: HashMap<String, String>,
     #[serde(default = "default_api_proxy_sequential_five_hour_limit_percent")]
     pub(crate) api_proxy_sequential_five_hour_limit_percent: f64,
+    #[serde(default = "default_api_proxy_five_hour_min_remaining_percent")]
+    pub(crate) api_proxy_five_hour_min_remaining_percent: f64,
+    #[serde(default = "default_api_proxy_concurrent_session_isolation")]
+    pub(crate) api_proxy_concurrent_session_isolation: bool,
+    #[serde(default)]
+    pub(crate) api_proxy_account_pools: Vec<ApiProxyAccountPool>,
     #[serde(default)]
     pub(crate) api_proxy_disabled_models: Vec<String>,
     #[serde(default)]
@@ -845,6 +936,8 @@ pub(crate) struct AppSettings {
     pub(crate) skipped_update_version: Option<String>,
     #[serde(default = "default_auto_silent_update")]
     pub(crate) auto_silent_update: bool,
+    #[serde(default = "default_window_close_behavior")]
+    pub(crate) window_close_behavior: WindowCloseBehavior,
     #[serde(default = "default_fingerprint_probe_models")]
     pub(crate) fingerprint_probe_models: Vec<String>,
     #[serde(default)]
@@ -891,6 +984,11 @@ impl Default for AppSettings {
             reset_credit_requests: HashMap::new(),
             api_proxy_sequential_five_hour_limit_percent:
                 default_api_proxy_sequential_five_hour_limit_percent(),
+            api_proxy_five_hour_min_remaining_percent:
+                default_api_proxy_five_hour_min_remaining_percent(),
+            api_proxy_concurrent_session_isolation:
+                default_api_proxy_concurrent_session_isolation(),
+            api_proxy_account_pools: Vec::new(),
             api_proxy_disabled_models: Vec::new(),
             auto_account_warmup_enabled: false,
             auto_account_warmup_schedule_enabled: false,
@@ -905,6 +1003,7 @@ impl Default for AppSettings {
             locale: AppLocale::default(),
             skipped_update_version: None,
             auto_silent_update: default_auto_silent_update(),
+            window_close_behavior: default_window_close_behavior(),
             fingerprint_probe_models: default_fingerprint_probe_models(),
             fingerprint_fallback_models: Vec::new(),
             fingerprint_auto_recovery_enabled: default_fingerprint_auto_recovery_enabled(),
@@ -946,6 +1045,9 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) api_proxy_load_balance_mode: Option<ApiProxyLoadBalanceMode>,
     pub(crate) account_order: Option<Vec<String>>,
     pub(crate) api_proxy_sequential_five_hour_limit_percent: Option<f64>,
+    pub(crate) api_proxy_five_hour_min_remaining_percent: Option<f64>,
+    pub(crate) api_proxy_concurrent_session_isolation: Option<bool>,
+    pub(crate) api_proxy_account_pools: Option<Vec<ApiProxyAccountPool>>,
     pub(crate) api_proxy_disabled_models: Option<Vec<String>>,
     pub(crate) auto_account_warmup_enabled: Option<bool>,
     pub(crate) auto_account_warmup_schedule_enabled: Option<bool>,
@@ -957,6 +1059,7 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) locale: Option<AppLocale>,
     pub(crate) skipped_update_version: Option<Option<String>>,
     pub(crate) auto_silent_update: Option<bool>,
+    pub(crate) window_close_behavior: Option<WindowCloseBehavior>,
     pub(crate) fingerprint_probe_models: Option<Vec<String>>,
     pub(crate) fingerprint_fallback_models: Option<Vec<String>>,
     pub(crate) fingerprint_auto_recovery_enabled: Option<bool>,
@@ -1926,5 +2029,33 @@ mod tests {
             vec!["gpt-6.2-astra".to_string()]
         );
         assert!(super::normalize_fingerprint_fallback_models(vec!["  ".to_string()]).is_empty());
+        assert_eq!(
+            parsed.window_close_behavior,
+            super::WindowCloseBehavior::MinimizeToTray
+        );
+        assert_eq!(parsed.api_proxy_five_hour_min_remaining_percent, 0.0);
+        assert!(parsed.api_proxy_concurrent_session_isolation);
+        assert!(parsed.api_proxy_account_pools.is_empty());
+        let patch2: AppSettingsPatch = serde_json::from_value(json!({
+            "windowCloseBehavior": "exit",
+            "apiProxyFiveHourMinRemainingPercent": 10,
+            "apiProxyConcurrentSessionIsolation": false,
+            "apiProxyAccountPools": [
+                { "id": "p1", "name": " Group A ", "accountKeys": ["a", "a", " "] },
+                { "id": "", "name": "   ", "accountKeys": ["b"] }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            patch2.window_close_behavior,
+            Some(super::WindowCloseBehavior::Exit)
+        );
+        assert_eq!(patch2.api_proxy_five_hour_min_remaining_percent, Some(10.0));
+        assert_eq!(patch2.api_proxy_concurrent_session_isolation, Some(false));
+        let normalized_pools =
+            super::normalize_api_proxy_account_pools(patch2.api_proxy_account_pools.unwrap());
+        assert_eq!(normalized_pools.len(), 1);
+        assert_eq!(normalized_pools[0].name, "Group A");
+        assert_eq!(normalized_pools[0].account_keys, vec!["a".to_string()]);
     }
 }
