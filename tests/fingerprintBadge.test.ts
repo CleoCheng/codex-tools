@@ -521,3 +521,86 @@ test("resolveFingerprintBadgeView distinguishes fallback-matched and uncertain p
     ],
   });
 });
+
+test("resolveFingerprintBadgeView and tooltip surface active runtime soft-degradation alerts without hiding red badges", () => {
+  const text = getUiCopy("zh-CN");
+  const normal = makeSummary({
+    degraded: false,
+    targetModel: "gpt-6.3-astra",
+    detectedModel: "gpt-6.3-astra",
+    detectedModelId: "gpt-6.3-astra",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        effort: "low",
+        degraded: false,
+        detectedModel: "gpt-6.3-astra",
+        detectedModelId: "gpt-6.3-astra",
+      }),
+    ],
+  });
+  const activeAlert = {
+    accountKey: "user@example.com|acc",
+    kind: "soft_degraded" as const,
+    model: "gpt-6.3-astra",
+    effort: "xhigh",
+    baselineMedianTokens: 620,
+    observedTokens: 38,
+    longContext: false,
+    strikes: 1,
+    triggeredAt: 1795200100,
+    quarantinedUntil: 1795201900,
+  };
+
+  const activeBadge = resolveFingerprintBadgeView(
+    normal,
+    text,
+    activeAlert,
+    1795200200,
+  );
+  assert.equal(activeBadge.kind, "single");
+  assert.equal(activeBadge.buttonTone, "isUncertain");
+  assert.equal(activeBadge.text, "思考骤降");
+
+  const activeTooltip = formatFingerprintTooltip(
+    normal,
+    text,
+    activeAlert,
+    1795200200,
+  );
+  assert.match(activeTooltip, /运行期被动哨兵（零探针）/);
+  assert.match(activeTooltip, /思考中位数 620 -> 38 tok/);
+
+  // Expired alert automatically falls back to normal green badge.
+  const expiredBadge = resolveFingerprintBadgeView(
+    normal,
+    text,
+    activeAlert,
+    1795202000,
+  );
+  assert.equal(expiredBadge.buttonTone, "isNormal");
+
+  // Already-red degraded badge must never be downgraded to amber by a runtime alert.
+  const degraded = makeSummary({
+    degraded: true,
+    targetModel: "gpt-6.3-astra",
+    detectedModel: "gpt-5.6-luna",
+    detectedModelId: "gpt-5.6-luna",
+    probes: [
+      makeProbe({
+        targetModel: "gpt-6.3-astra",
+        effort: "low",
+        degraded: true,
+        detectedModel: "gpt-5.6-luna",
+        detectedModelId: "gpt-5.6-luna",
+      }),
+    ],
+  });
+  const degradedBadge = resolveFingerprintBadgeView(
+    degraded,
+    text,
+    activeAlert,
+    1795200200,
+  );
+  assert.equal(degradedBadge.buttonTone, "isDegraded");
+});

@@ -12,6 +12,8 @@ import { ClassicAccountTokenCard } from "./ClassicAccountTokenCard";
 import type { ClassicAccountsWorkspace } from "./useClassicAccounts";
 import {
   DEFAULT_FINGERPRINT_PROBE_MODELS,
+  formatSentinelAlertDetail,
+  isActiveSentinelAlert,
   resolveFingerprintBadgeView,
   resolveSummaryProbes,
   shortModelTag,
@@ -52,6 +54,12 @@ export function ClassicAccountDetail({
   const selectedFingerprint = selectedRow
     ? actions.accountFingerprints?.[selectedRow.account.accountKey]
     : undefined;
+  const selectedSentinelAlertRaw = selectedRow
+    ? actions.accountSentinelAlerts?.[selectedRow.account.accountKey]
+    : undefined;
+  const selectedSentinelAlert = isActiveSentinelAlert(selectedSentinelAlertRaw)
+    ? selectedSentinelAlertRaw
+    : null;
   const selectedProbingFingerprint = selectedRow
     ? Boolean(
         actions.probingAccountKeys?.includes(selectedRow.account.accountKey),
@@ -96,14 +104,26 @@ export function ClassicAccountDetail({
             <section className="detailCard fingerprintDetailCard">
               <div className="detailCardTitle">
                 <h3>{text.fingerprintSectionTitle}</h3>
-                {(selectedProbingFingerprint || selectedFingerprint) && (
+                {(selectedProbingFingerprint ||
+                  selectedFingerprint ||
+                  selectedSentinelAlert) && (
                   <FingerprintBadge
-                    view={resolveFingerprintBadgeView(selectedFingerprint, text)}
+                    view={resolveFingerprintBadgeView(
+                      selectedFingerprint,
+                      text,
+                      selectedSentinelAlert,
+                    )}
                     probing={selectedProbingFingerprint}
                     probingLabel={text.fingerprintProbing}
                   />
                 )}
               </div>
+
+              {selectedSentinelAlert && (
+                <p className="fingerprintDetailNote isUncertain">
+                  {formatSentinelAlertDetail(selectedSentinelAlert, text)}
+                </p>
+              )}
 
               {selectedFingerprint ? (
                 <>
@@ -302,6 +322,21 @@ export function ClassicAccountDetail({
               )}
 
               <div className="fingerprintDetailActions">
+                {selectedSentinelAlert &&
+                  actions.onClearAccountSentinelAlert && (
+                    <button
+                      type="button"
+                      className="ghost fingerprintDetailProbeButton"
+                      disabled={authBusy}
+                      onClick={() =>
+                        void actions.onClearAccountSentinelAlert?.(
+                          selectedRow.account.accountKey,
+                        )
+                      }
+                    >
+                      {text.fingerprintClearAlertAction}
+                    </button>
+                  )}
                 <button
                   type="button"
                   className="ghost fingerprintDetailProbeButton"

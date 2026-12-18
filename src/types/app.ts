@@ -632,6 +632,24 @@ export type AccountFingerprintProgressEvent = {
   trigger?: string | null;
 };
 
+export type AccountSentinelAlert = {
+  accountKey: string;
+  kind:
+    | "soft_degraded"
+    | "long_context_soft_degraded"
+    | "effort_mismatch"
+    | "model_mismatch"
+    | string;
+  model: string;
+  effort: string | null;
+  baselineMedianTokens: number | null;
+  observedTokens: number | null;
+  longContext: boolean;
+  strikes: number;
+  triggeredAt: number;
+  quarantinedUntil: number;
+};
+
 export type AutoSwitchStatus = {
   stage:
     | "idle"

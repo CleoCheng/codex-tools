@@ -42,6 +42,8 @@ export function AccountsView({
     onSwitch: c.onSwitch,
     onDelete: (account) => void c.onDelete(account),
     accountFingerprints: c.settings.accountFingerprints,
+    accountSentinelAlerts: c.accountSentinelAlerts,
+    onClearAccountSentinelAlert: c.onClearAccountSentinelAlert,
     fingerprintProbeModels: c.settings.fingerprintProbeModels,
     fingerprintFallbackModels: c.settings.fingerprintFallbackModels,
     fingerprintProbeModelOptions: c.fingerprintProbeModelOptions,

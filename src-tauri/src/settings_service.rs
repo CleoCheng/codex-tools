@@ -44,6 +44,9 @@ pub(crate) async fn get_app_settings_internal(
     crate::fingerprint::sync_runtime_conservative_pacing(
         store.settings.fingerprint_conservative_pacing,
     );
+    crate::fingerprint::sync_runtime_five_hour_min_remaining_percent(
+        store.settings.api_proxy_five_hour_min_remaining_percent,
+    );
     crate::sync_runtime_window_close_behavior(store.settings.window_close_behavior);
     if warmup_ids != store.settings.auto_account_warmup_account_ids
         || probe_models != store.settings.fingerprint_probe_models
@@ -178,8 +181,9 @@ pub(crate) async fn update_app_settings_internal(
                 normalize_api_proxy_sequential_five_hour_limit_percent(value);
         }
         if let Some(value) = patch.api_proxy_five_hour_min_remaining_percent {
-            store.settings.api_proxy_five_hour_min_remaining_percent =
-                normalize_api_proxy_five_hour_min_remaining_percent(value);
+            let clamped = normalize_api_proxy_five_hour_min_remaining_percent(value);
+            store.settings.api_proxy_five_hour_min_remaining_percent = clamped;
+            crate::fingerprint::sync_runtime_five_hour_min_remaining_percent(clamped);
         }
         if let Some(value) = patch.api_proxy_concurrent_session_isolation {
             store.settings.api_proxy_concurrent_session_isolation = value;

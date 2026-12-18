@@ -881,8 +881,10 @@ pub(crate) async fn refresh_chatgpt_auth_tokens(auth_json: &Value) -> Result<Val
         form_pairs.push(("client_id", client_id));
     }
 
+    let (_, client_user_agent) = crate::proxy_service::codex_client_identity_pair();
     let client = reqwest::Client::builder()
-        .user_agent("codex-tools/0.1")
+        .user_agent(client_user_agent)
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
@@ -953,8 +955,10 @@ async fn exchange_authorization_code(
     code: &str,
     pending: &PendingOauthLogin,
 ) -> Result<Value, String> {
+    let (_, client_user_agent) = crate::proxy_service::codex_client_identity_pair();
     let client = reqwest::Client::builder()
-        .user_agent("codex-tools/0.1")
+        .user_agent(client_user_agent)
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|error| format!("创建 HTTP 客户端失败: {error}"))?;
 

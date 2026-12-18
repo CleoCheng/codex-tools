@@ -47,11 +47,16 @@ export function ClassicAccountRow({
   const accountAddress = displayAccountAddress(account, text.emptyValue);
   const issueReason = accountIssueReason(account, text.issueFallbackReason);
   const fingerprint = actions.accountFingerprints?.[account.accountKey];
+  const sentinelAlert = actions.accountSentinelAlerts?.[account.accountKey];
   const isProbingFingerprint = Boolean(
     actions.probingAccountKeys?.includes(account.accountKey),
   );
-  const fpBadgeView = resolveFingerprintBadgeView(fingerprint, text);
-  const fpTooltip = formatFingerprintTooltip(fingerprint, text);
+  const fpBadgeView = resolveFingerprintBadgeView(
+    fingerprint,
+    text,
+    sentinelAlert,
+  );
+  const fpTooltip = formatFingerprintTooltip(fingerprint, text, sentinelAlert);
   return (
     <AccountListRow current={account.isCurrent} selected={isSelected} status={status} onInspect={() => selectAccount(account.id)}>
       <div className="accountIdentityCell">

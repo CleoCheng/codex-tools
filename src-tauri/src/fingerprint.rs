@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Cursor;
 use std::io::Read;
@@ -8,6 +9,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -38,6 +40,7 @@ use crate::models::normalize_fingerprint_fallback_models;
 use crate::models::normalize_fingerprint_probe_models;
 use crate::models::AccountFingerprintProgressEvent;
 use crate::models::AccountFingerprintSummary;
+use crate::models::AccountSentinelAlert;
 use crate::models::AccountSourceKind;
 use crate::models::AccountsStore;
 use crate::models::FingerprintBankStatus;
@@ -63,6 +66,7 @@ const BANK_META_JSON: &str = include_str!("fingerprint_data/bank_meta.json");
 pub(crate) const PROBE_REASONING_EFFORT: &str = "low";
 pub(crate) const ACCOUNT_FINGERPRINT_PROGRESS_EVENT: &str = "account-fingerprint-progress";
 pub(crate) const FINGERPRINT_BANK_UPDATED_EVENT: &str = "fingerprint-bank-updated";
+pub(crate) const ACCOUNT_SENTINEL_ALERT_UPDATED_EVENT: &str = "account-sentinel-alert-updated";
 
 const FINGERPRINT_BANK_DATA_MIRRORS: &[&str] = &[
     "https://lm.ikale.io/data/",
@@ -122,6 +126,24 @@ const SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL: usize = 24;
 const SENTINEL_AUDIT_HEALTHY_CALL_INTERVAL_CONSERVATIVE: usize = 48;
 const SENTINEL_AUDIT_COOLDOWN_SECS: i64 = 60 * 60;
 const SENTINEL_AUDIT_COOLDOWN_CONSERVATIVE_SECS: i64 = 2 * 60 * 60;
+const EFFORT_MISMATCH_QUARANTINE_BACKOFF_SECS: [i64; 3] = [15 * 60, 30 * 60, 60 * 60];
+const SOFT_DEGRADE_MIN_INPUT_TOKENS: i64 = 1_200;
+const SOFT_DEGRADE_MIN_UNCACHED_INPUT_TOKENS: i64 = 300;
+const SOFT_DEGRADE_MIN_OUTPUT_TOKENS: i64 = 150;
+const SOFT_DEGRADE_MIN_CACHED_OUTPUT_TOKENS: i64 = 220;
+const SOFT_DEGRADE_LONG_CONTEXT_INPUT_TOKENS: i64 = 32_000;
+const SOFT_DEGRADE_BASELINE_MIN_SAMPLES: usize = 6;
+const SOFT_DEGRADE_ACCOUNT_WINDOW: usize = 24;
+const SOFT_DEGRADE_POOL_WINDOW: usize = 48;
+const SOFT_DEGRADE_MIN_BASELINE_MEDIAN: f64 = 180.0;
+const SOFT_DEGRADE_DROP_RATIO_OF_BASELINE: f64 = 0.25;
+const SOFT_DEGRADE_DROP_FLOOR_TOKENS: f64 = 24.0;
+const SOFT_DEGRADE_DROP_CEILING_TOKENS: f64 = 96.0;
+const SOFT_DEGRADE_MAX_REASONING_TO_OUTPUT_RATIO: f64 = 0.20;
+const SOFT_DEGRADE_HEALTHY_RESET_RATIO: f64 = 0.50;
+const SOFT_DEGRADE_HEALTHY_ABSOLUTE_TOKENS: i64 = 128;
+const SOFT_DEGRADE_CONSECUTIVE_THRESHOLD: usize = 4;
+const SOFT_DEGRADE_QUARANTINE_BACKOFF_SECS: [i64; 2] = [30 * 60, 60 * 60];
 
 const RECOVERY_BACKOFF_SECS: [i64; 5] = [60 * 60, 2 * 60 * 60, 4 * 60 * 60, 8 * 60 * 60, 12 * 60 * 60];
 const RECOVERY_BACKOFF_CONSERVATIVE_SECS: [i64; 5] =
@@ -577,6 +599,7 @@ static BANK_SYNC_STATE: OnceLock<StdMutex<BankSyncState>> = OnceLock::new();
 static BANK_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static FALLBACK_MODELS_CACHE: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
 static CONSERVATIVE_PACING_CACHE: AtomicBool = AtomicBool::new(true);
+static FIVE_HOUR_MIN_REMAINING_BITS_CACHE: AtomicU64 = AtomicU64::new(0);
 static LAST_RECOVERY_PROBE_FINISHED_AT: AtomicI64 = AtomicI64::new(0);
 
 pub(crate) fn sync_runtime_conservative_pacing(enabled: bool) {
@@ -585,6 +608,24 @@ pub(crate) fn sync_runtime_conservative_pacing(enabled: bool) {
 
 pub(crate) fn is_conservative_pacing_enabled() -> bool {
     CONSERVATIVE_PACING_CACHE.load(Ordering::SeqCst)
+}
+
+pub(crate) fn sync_runtime_five_hour_min_remaining_percent(value: f64) {
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, 95.0)
+    } else {
+        0.0
+    };
+    FIVE_HOUR_MIN_REMAINING_BITS_CACHE.store(clamped.to_bits(), Ordering::SeqCst);
+}
+
+pub(crate) fn current_runtime_five_hour_min_remaining_percent() -> f64 {
+    let value = f64::from_bits(FIVE_HOUR_MIN_REMAINING_BITS_CACHE.load(Ordering::SeqCst));
+    if value.is_finite() {
+        value.clamp(0.0, 95.0)
+    } else {
+        0.0
+    }
 }
 
 fn bank_sync_state() -> &'static StdMutex<BankSyncState> {
@@ -2430,6 +2471,7 @@ async fn run_single_sample(
     .map_err(|e| format!("序列化指纹探测请求失败: {e}"))?;
 
     let (client_version, client_user_agent) = proxy_service::codex_client_identity_pair();
+    let installation_id = proxy_service::account_scoped_installation_id(account_key);
     let mut refreshed_on_401 = false;
 
     for attempt in 1..=PROBE_MAX_ATTEMPTS {
@@ -2445,6 +2487,8 @@ async fn run_single_sample(
             .header("Originator", "codex_cli_rs")
             .header("Version", &client_version)
             .header("session-id", Uuid::new_v4().to_string())
+            .header("x-client-request-id", Uuid::new_v4().to_string())
+            .header("x-codex-installation-id", &installation_id)
             .body(body.clone())
             .send()
             .await;
@@ -3640,6 +3684,9 @@ fn account_has_blocking_auth_or_usage_issue(account: &StoredAccount) -> bool {
 
 fn quota_window_deferral(window: Option<&UsageWindow>, threshold: f64, now: i64) -> Option<i64> {
     let window = window?;
+    if window.reset_at.is_some_and(|ts| ts <= now) {
+        return None;
+    }
     if !window.used_percent.is_finite() || window.used_percent < threshold {
         return None;
     }
@@ -3651,13 +3698,24 @@ fn quota_window_deferral(window: Option<&UsageWindow>, threshold: f64, now: i64)
     )
 }
 
-fn quota_deferral_until(usage: Option<&UsageSnapshot>, now: i64) -> Option<i64> {
+fn effective_background_probe_max_five_hour_used(min_remaining_percent: f64) -> f64 {
+    let clamped = if min_remaining_percent.is_finite() {
+        min_remaining_percent.clamp(0.0, 95.0)
+    } else {
+        0.0
+    };
+    let user_cap = (100.0 - clamped).max(5.0);
+    RECOVERY_MAX_FIVE_HOUR_USED_PERCENT.min(user_cap)
+}
+
+fn quota_deferral_until_with_min_remaining(
+    usage: Option<&UsageSnapshot>,
+    now: i64,
+    min_remaining_percent: f64,
+) -> Option<i64> {
     let usage = usage?;
-    let five_hour = quota_window_deferral(
-        usage.five_hour.as_ref(),
-        RECOVERY_MAX_FIVE_HOUR_USED_PERCENT,
-        now,
-    );
+    let five_hour_cap = effective_background_probe_max_five_hour_used(min_remaining_percent);
+    let five_hour = quota_window_deferral(usage.five_hour.as_ref(), five_hour_cap, now);
     let one_week = quota_window_deferral(
         usage.one_week.as_ref(),
         RECOVERY_MAX_ONE_WEEK_USED_PERCENT,
@@ -3668,6 +3726,10 @@ fn quota_deferral_until(usage: Option<&UsageSnapshot>, now: i64) -> Option<i64> 
         (Some(a), None) | (None, Some(a)) => Some(a),
         (None, None) => None,
     }
+}
+
+fn quota_deferral_until(usage: Option<&UsageSnapshot>, now: i64) -> Option<i64> {
+    quota_deferral_until_with_min_remaining(usage, now, 0.0)
 }
 
 fn window_reset_since(
@@ -3820,11 +3882,12 @@ enum RecoveryEligibility {
     Due,
 }
 
-fn recovery_probe_due_with_pacing(
+fn recovery_probe_due_with_pacing_and_floor(
     account: &StoredAccount,
     summary: &AccountFingerprintSummary,
     now: i64,
     conservative: bool,
+    min_remaining_percent: f64,
 ) -> RecoveryEligibility {
     if !matches!(account.source_kind, AccountSourceKind::Chatgpt)
         || account.api_proxy_enabled
@@ -3833,7 +3896,9 @@ fn recovery_probe_due_with_pacing(
     {
         return RecoveryEligibility::Skip;
     }
-    if let Some(defer_until) = quota_deferral_until(account.usage.as_ref(), now) {
+    if let Some(defer_until) =
+        quota_deferral_until_with_min_remaining(account.usage.as_ref(), now, min_remaining_percent)
+    {
         return RecoveryEligibility::DeferUntil(defer_until);
     }
     let last_attempt_at = summary
@@ -3869,6 +3934,15 @@ fn recovery_probe_due_with_pacing(
         return RecoveryEligibility::Due;
     }
     RecoveryEligibility::Wait
+}
+
+fn recovery_probe_due_with_pacing(
+    account: &StoredAccount,
+    summary: &AccountFingerprintSummary,
+    now: i64,
+    conservative: bool,
+) -> RecoveryEligibility {
+    recovery_probe_due_with_pacing_and_floor(account, summary, now, conservative, 0.0)
 }
 
 fn recovery_probe_due(
@@ -4153,11 +4227,6 @@ pub(crate) async fn probe_account_fingerprints_internal(
         normalize_fingerprint_probe_models(configured_models)
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(PROBE_ATTEMPT_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建指纹探测 HTTP 客户端失败: {e}"))?;
-
     let is_batch = targets.len() > 1;
     let concurrency = if conservative_pacing && is_batch {
         PROBE_ACCOUNT_CONCURRENCY_CONSERVATIVE
@@ -4169,7 +4238,6 @@ pub(crate) async fn probe_account_fingerprints_internal(
     let mut tasks = stream::iter(targets.into_iter().enumerate().map(|(index, account)| {
         let target_models = target_models.clone();
         let fallback_models = fallback_models.clone();
-        let client = client.clone();
         async move {
             if conservative_pacing && is_batch && index > 0 {
                 let jitter =
@@ -4177,6 +4245,26 @@ pub(crate) async fn probe_account_fingerprints_internal(
                 tokio::time::sleep(Duration::from_millis(PROBE_BATCH_STAGGER_MIN_MS + jitter))
                     .await;
             }
+            // 每个账号独占独立 HTTP 客户端与连接池，防止批量检测时多号复用同一条 TCP/TLS/HTTP2 连接。
+            let account_key = account.account_key();
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_secs(PROBE_ATTEMPT_TIMEOUT_SECS))
+                .pool_max_idle_per_host(2)
+                .build()
+            {
+                Ok(client) => client,
+                Err(e) => {
+                    return (
+                        account_key,
+                        error_summary(
+                            &target_models,
+                            0,
+                            None,
+                            format!("创建指纹探测 HTTP 客户端失败: {e}"),
+                        ),
+                    );
+                }
+            };
             probe_single_account_with_pacing(
                 app,
                 state,
@@ -4204,6 +4292,7 @@ pub(crate) async fn probe_account_fingerprints_internal(
             probe_succeeded,
             false,
         );
+        emit_sentinel_alerts(app);
         let status = if summary.error.is_some() {
             "error"
         } else {
@@ -4261,9 +4350,23 @@ struct SentinelTrigger {
     trigger_model: String,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SoftDegradeStreak {
+    samples: Vec<i64>,
+    long_context_hits: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoftBaselineOutcome {
+    NotSubstantive,
+    HealthyBaseline,
+    SoftDrop { triggered_alert: bool },
+}
+
 #[derive(Default)]
 struct SentinelTracker {
     streaks: HashMap<String, usize>,
+    low_reasoning_long_context_hits: HashMap<String, usize>,
     healthy_calls: HashMap<String, usize>,
     last_probed_at: HashMap<String, i64>,
     last_audit_at: HashMap<String, i64>,
@@ -4274,6 +4377,15 @@ struct SentinelTracker {
     in_flight_suspect: HashSet<String>,
     in_flight_audit: HashSet<String>,
     waiters: HashMap<String, Vec<oneshot::Sender<bool>>>,
+    /// 按 (account_key, normalized_model, effort) 记录健康重推理思考 token 滑动窗口。
+    account_reasoning_windows: HashMap<(String, String, String), VecDeque<i64>>,
+    /// 按 (normalized_model, effort) 记录全池健康重推理思考 token 滑动窗口（用于新号冷启动基线）。
+    pool_reasoning_windows: HashMap<(String, String), VecDeque<i64>>,
+    soft_degrade_streaks: HashMap<String, SoftDegradeStreak>,
+    soft_degrade_strikes: HashMap<String, u32>,
+    effort_mismatch_strikes: HashMap<String, u32>,
+    active_alerts: HashMap<String, AccountSentinelAlert>,
+    alerts_version: u64,
 }
 
 fn sentinel_tracker() -> &'static StdMutex<SentinelTracker> {
@@ -4299,6 +4411,91 @@ pub(crate) fn quarantine_account_on_mismatch(account_key: &str) {
 
 pub(crate) fn clear_account_runtime_quarantine(account_key: &str) {
     lock_sentinel_tracker().clear_quarantine(account_key);
+}
+
+pub(crate) fn list_active_sentinel_alerts_internal() -> HashMap<String, AccountSentinelAlert> {
+    let now = now_unix_seconds();
+    lock_sentinel_tracker().active_alerts_snapshot(now)
+}
+
+fn emit_sentinel_alerts(app: &AppHandle) {
+    let alerts = list_active_sentinel_alerts_internal();
+    let _ = app.emit(ACCOUNT_SENTINEL_ALERT_UPDATED_EVENT, alerts);
+}
+
+pub(crate) fn clear_account_sentinel_alert_internal(
+    app: &AppHandle,
+    account_key: &str,
+) -> HashMap<String, AccountSentinelAlert> {
+    let now = now_unix_seconds();
+    let alerts = {
+        let mut tracker = lock_sentinel_tracker();
+        tracker.clear_quarantine(account_key);
+        tracker.active_alerts_snapshot(now)
+    };
+    let _ = app.emit(ACCOUNT_SENTINEL_ALERT_UPDATED_EVENT, alerts.clone());
+    alerts
+}
+
+fn median_i64(values: &[i64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid] as f64)
+    } else {
+        Some((sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0)
+    }
+}
+
+fn median_deque_i64(values: &VecDeque<i64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<i64> = values.iter().copied().collect();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid] as f64)
+    } else {
+        Some((sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0)
+    }
+}
+
+fn push_bounded_deque(deque: &mut VecDeque<i64>, value: i64, cap: usize) {
+    if deque.len() >= cap {
+        deque.pop_front();
+    }
+    deque.push_back(value);
+}
+
+fn is_substantive_heavy_reasoning_turn(obs: &ProxySentinelObservation) -> bool {
+    let input_tokens = obs.input_tokens.unwrap_or(0);
+    let output_tokens = obs.output_tokens.unwrap_or(0);
+    if input_tokens < SOFT_DEGRADE_MIN_INPUT_TOKENS || output_tokens < SOFT_DEGRADE_MIN_OUTPUT_TOKENS
+    {
+        return false;
+    }
+    if let Some(cached) = obs.cached_input_tokens {
+        let uncached_input = input_tokens.saturating_sub(cached);
+        if uncached_input < SOFT_DEGRADE_MIN_UNCACHED_INPUT_TOKENS
+            && output_tokens < SOFT_DEGRADE_MIN_CACHED_OUTPUT_TOKENS
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_sentinel_effort_bucket(effort: Option<&str>) -> Option<String> {
+    let lower = effort?.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "high" | "xhigh" | "max" | "ultra" => Some(lower),
+        _ => None,
+    }
 }
 
 fn sentinel_tracker_complete_probe(
@@ -4443,19 +4640,243 @@ impl SentinelTracker {
                 .is_some_and(|&until| now < until)
     }
 
-    fn quarantine_on_mismatch(&mut self, account_key: &str, now: i64) {
-        let until = now.saturating_add(SENTINEL_MISMATCH_QUARANTINE_SECS);
-        self.quarantined_until
+    fn quarantine_for(&mut self, account_key: &str, duration_secs: i64, now: i64) -> i64 {
+        let until = now.saturating_add(duration_secs.max(1));
+        let entry = self
+            .quarantined_until
             .entry(account_key.to_string())
             .and_modify(|prev| *prev = (*prev).max(until))
             .or_insert(until);
+        *entry
+    }
+
+    fn quarantine_on_mismatch(&mut self, account_key: &str, now: i64) {
+        self.quarantine_for(account_key, SENTINEL_MISMATCH_QUARANTINE_SECS, now);
+    }
+
+    fn set_active_alert(&mut self, alert: AccountSentinelAlert) {
+        self.active_alerts.insert(alert.account_key.clone(), alert);
+        self.alerts_version = self.alerts_version.saturating_add(1);
+    }
+
+    fn clear_active_alert(&mut self, account_key: &str) {
+        if self.active_alerts.remove(account_key).is_some() {
+            self.alerts_version = self.alerts_version.saturating_add(1);
+        }
+    }
+
+    fn active_alerts_snapshot(&mut self, now: i64) -> HashMap<String, AccountSentinelAlert> {
+        let before = self.active_alerts.len();
+        self.active_alerts
+            .retain(|_, alert| alert.quarantined_until > now);
+        if self.active_alerts.len() != before {
+            self.alerts_version = self.alerts_version.saturating_add(1);
+        }
+        self.active_alerts.clone()
     }
 
     fn clear_quarantine(&mut self, account_key: &str) {
         self.quarantined_until.remove(account_key);
         self.streaks.insert(account_key.to_string(), 0);
+        self.low_reasoning_long_context_hits.remove(account_key);
         self.healthy_calls.insert(account_key.to_string(), 0);
         self.last_low_reasoning_clean_at.remove(account_key);
+        self.soft_degrade_streaks.remove(account_key);
+        self.soft_degrade_strikes.remove(account_key);
+        self.effort_mismatch_strikes.remove(account_key);
+        self.clear_active_alert(account_key);
+    }
+
+    fn reference_reasoning_baseline(
+        &self,
+        account_key: &str,
+        normalized_model: &str,
+        effort_bucket: &str,
+    ) -> Option<f64> {
+        if let Some(window) = self.account_reasoning_windows.get(&(
+            account_key.to_string(),
+            normalized_model.to_string(),
+            effort_bucket.to_string(),
+        )) {
+            if window.len() >= SOFT_DEGRADE_BASELINE_MIN_SAMPLES {
+                return median_deque_i64(window);
+            }
+        }
+        self.pool_reasoning_windows
+            .get(&(normalized_model.to_string(), effort_bucket.to_string()))
+            .filter(|window| window.len() >= SOFT_DEGRADE_BASELINE_MIN_SAMPLES)
+            .and_then(median_deque_i64)
+    }
+
+    fn record_healthy_reasoning_baseline(
+        &mut self,
+        account_key: &str,
+        normalized_model: &str,
+        effort_bucket: &str,
+        reasoning_tokens: i64,
+    ) {
+        let account_window = self
+            .account_reasoning_windows
+            .entry((
+                account_key.to_string(),
+                normalized_model.to_string(),
+                effort_bucket.to_string(),
+            ))
+            .or_default();
+        push_bounded_deque(account_window, reasoning_tokens, SOFT_DEGRADE_ACCOUNT_WINDOW);
+
+        let pool_window = self
+            .pool_reasoning_windows
+            .entry((normalized_model.to_string(), effort_bucket.to_string()))
+            .or_default();
+        push_bounded_deque(pool_window, reasoning_tokens, SOFT_DEGRADE_POOL_WINDOW);
+    }
+
+    fn clear_soft_or_effort_alert_if_present(&mut self, account_key: &str) {
+        let should_clear = self.active_alerts.get(account_key).is_some_and(|alert| {
+            matches!(
+                alert.kind.as_str(),
+                "soft_degraded" | "long_context_soft_degraded" | "effort_mismatch"
+            )
+        });
+        if should_clear {
+            self.quarantined_until.remove(account_key);
+            self.clear_active_alert(account_key);
+        }
+    }
+
+    /// 零额外请求的真实流量“同权重软降智（思考预算骤降）”基线监测：
+    /// 仅在重推理档位的实质性长任务上建立分桶中位数基线，连续 4 次骤降超过 75% 且思考占比 < 20% 时，
+    /// 直接进行临时软降权并推送运行时预警，绝不主动发题库/探针轰炸号池。
+    fn observe_heavy_reasoning_baseline(
+        &mut self,
+        obs: &ProxySentinelObservation,
+        reasoning_tokens: i64,
+        now: i64,
+    ) -> SoftBaselineOutcome {
+        let Some(effort_bucket) = normalize_sentinel_effort_bucket(obs.reasoning_effort.as_deref())
+        else {
+            return SoftBaselineOutcome::NotSubstantive;
+        };
+        let norm_model = proxy_service::normalize_model_for_fingerprint(&obs.model);
+        let norm_model = if norm_model.is_empty() {
+            obs.model.trim().to_ascii_lowercase()
+        } else {
+            norm_model
+        };
+        if !is_substantive_heavy_reasoning_turn(obs) {
+            if reasoning_tokens >= SOFT_DEGRADE_HEALTHY_ABSOLUTE_TOKENS {
+                self.soft_degrade_streaks.remove(&obs.account_key);
+                self.soft_degrade_strikes.remove(&obs.account_key);
+                self.effort_mismatch_strikes.remove(&obs.account_key);
+                self.clear_soft_or_effort_alert_if_present(&obs.account_key);
+            }
+            return SoftBaselineOutcome::NotSubstantive;
+        }
+
+        let baseline =
+            self.reference_reasoning_baseline(&obs.account_key, &norm_model, &effort_bucket);
+        let output_tokens = obs.output_tokens.unwrap_or(0).max(1);
+        let is_soft_drop = baseline.is_some_and(|base| {
+            if base < SOFT_DEGRADE_MIN_BASELINE_MEDIAN {
+                return false;
+            }
+            let drop_threshold = (base * SOFT_DEGRADE_DROP_RATIO_OF_BASELINE)
+                .clamp(SOFT_DEGRADE_DROP_FLOOR_TOKENS, SOFT_DEGRADE_DROP_CEILING_TOKENS);
+            (reasoning_tokens as f64) < drop_threshold
+                && (reasoning_tokens as f64)
+                    < (output_tokens as f64) * SOFT_DEGRADE_MAX_REASONING_TO_OUTPUT_RATIO
+        });
+
+        if is_soft_drop {
+            let is_long_context =
+                obs.input_tokens.unwrap_or(0) >= SOFT_DEGRADE_LONG_CONTEXT_INPUT_TOKENS;
+            let streak = self
+                .soft_degrade_streaks
+                .entry(obs.account_key.clone())
+                .or_default();
+            streak.samples.push(reasoning_tokens);
+            if is_long_context {
+                streak.long_context_hits = streak.long_context_hits.saturating_add(1);
+            }
+            if streak.samples.len() < SOFT_DEGRADE_CONSECUTIVE_THRESHOLD {
+                return SoftBaselineOutcome::SoftDrop {
+                    triggered_alert: false,
+                };
+            }
+            let observed_median = median_i64(&streak.samples)
+                .map(|v| v.round() as i64)
+                .unwrap_or(reasoning_tokens);
+            let long_context = streak.long_context_hits >= 2;
+            self.soft_degrade_streaks.remove(&obs.account_key);
+
+            let strikes = {
+                let entry = self
+                    .soft_degrade_strikes
+                    .entry(obs.account_key.clone())
+                    .or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            let idx = (strikes.saturating_sub(1) as usize)
+                .min(SOFT_DEGRADE_QUARANTINE_BACKOFF_SECS.len() - 1);
+            let duration = SOFT_DEGRADE_QUARANTINE_BACKOFF_SECS[idx];
+            let until = self.quarantine_for(&obs.account_key, duration, now);
+            let baseline_median_tokens = baseline.map(|v| v.round() as i64);
+            let kind = if long_context {
+                "long_context_soft_degraded"
+            } else {
+                "soft_degraded"
+            };
+            self.set_active_alert(AccountSentinelAlert {
+                account_key: obs.account_key.clone(),
+                kind: kind.to_string(),
+                model: norm_model.clone(),
+                effort: Some(effort_bucket.clone()),
+                baseline_median_tokens,
+                observed_tokens: Some(observed_median),
+                long_context,
+                strikes,
+                triggered_at: now,
+                quarantined_until: until,
+            });
+            log::warn!(
+                "FINGERPRINT_SENTINEL action=soft_degrade_quarantine kind={} account={} model={} effort={} baseline={:?} observed={} strikes={} quarantine_secs={}",
+                kind,
+                obs.account_key,
+                norm_model,
+                effort_bucket,
+                baseline_median_tokens,
+                observed_median,
+                strikes,
+                duration
+            );
+            return SoftBaselineOutcome::SoftDrop {
+                triggered_alert: true,
+            };
+        }
+
+        let qualifies_healthy_reset = reasoning_tokens >= SOFT_DEGRADE_HEALTHY_ABSOLUTE_TOKENS
+            || baseline.is_some_and(|base| {
+                (reasoning_tokens as f64) >= base * SOFT_DEGRADE_HEALTHY_RESET_RATIO
+            });
+        if qualifies_healthy_reset {
+            self.soft_degrade_streaks.remove(&obs.account_key);
+            self.soft_degrade_strikes.remove(&obs.account_key);
+            self.effort_mismatch_strikes.remove(&obs.account_key);
+            self.low_reasoning_long_context_hits.remove(&obs.account_key);
+            self.clear_soft_or_effort_alert_if_present(&obs.account_key);
+        }
+        if reasoning_tokens >= SENTINEL_HEALTHY_REASONING_THRESHOLD {
+            self.record_healthy_reasoning_baseline(
+                &obs.account_key,
+                &norm_model,
+                &effort_bucket,
+                reasoning_tokens,
+            );
+            return SoftBaselineOutcome::HealthyBaseline;
+        }
+        SoftBaselineOutcome::NotSubstantive
     }
 
     fn push_waiter(&mut self, account_key: &str, waiter: Option<oneshot::Sender<bool>>) {
@@ -4514,7 +4935,29 @@ impl SentinelTracker {
         let verdict = classify_sentinel_observation_with_fallbacks(obs, fallback_models);
         match verdict {
             SentinelVerdict::ImmediateModelMismatch => {
-                self.quarantine_on_mismatch(&obs.account_key, now);
+                let until = self.quarantine_for(
+                    &obs.account_key,
+                    SENTINEL_MISMATCH_QUARANTINE_SECS,
+                    now,
+                );
+                let norm_model = proxy_service::normalize_model_for_fingerprint(&obs.model);
+                self.set_active_alert(AccountSentinelAlert {
+                    account_key: obs.account_key.clone(),
+                    kind: "model_mismatch".to_string(),
+                    model: if norm_model.is_empty() {
+                        obs.model.clone()
+                    } else {
+                        norm_model
+                    },
+                    effort: obs.reasoning_effort.clone(),
+                    baseline_median_tokens: None,
+                    observed_tokens: obs.reasoning_tokens,
+                    long_context: obs.input_tokens.unwrap_or(0)
+                        >= SOFT_DEGRADE_LONG_CONTEXT_INPUT_TOKENS,
+                    strikes: 1,
+                    triggered_at: now,
+                    quarantined_until: until,
+                });
                 if self.is_in_flight(&obs.account_key) {
                     self.push_waiter(&obs.account_key, waiter);
                     return None;
@@ -4540,7 +4983,21 @@ impl SentinelTracker {
             }
             SentinelVerdict::Healthy | SentinelVerdict::PassiveTraffic => {
                 if matches!(verdict, SentinelVerdict::Healthy) {
+                    if let Some(rt) = obs.reasoning_tokens {
+                        if is_heavy_reasoning_target(&obs.model, obs.reasoning_effort.as_deref()) {
+                            if let SoftBaselineOutcome::SoftDrop { triggered_alert } =
+                                self.observe_heavy_reasoning_baseline(obs, rt, now)
+                            {
+                                if let Some(tx) = waiter {
+                                    let _ = tx.send(triggered_alert);
+                                }
+                                return None;
+                            }
+                        }
+                    }
                     self.streaks.insert(obs.account_key.clone(), 0);
+                    self.low_reasoning_long_context_hits
+                        .remove(&obs.account_key);
                     self.last_low_reasoning_clean_at.remove(&obs.account_key);
                 }
                 if let Some(tx) = waiter {
@@ -4573,8 +5030,18 @@ impl SentinelTracker {
                 ))
             }
             SentinelVerdict::Ignored => {
+                let mut replay_degraded = false;
+                if let Some(rt) = obs.reasoning_tokens {
+                    if is_heavy_reasoning_target(&obs.model, obs.reasoning_effort.as_deref()) {
+                        if let SoftBaselineOutcome::SoftDrop { triggered_alert } =
+                            self.observe_heavy_reasoning_baseline(obs, rt, now)
+                        {
+                            replay_degraded = triggered_alert;
+                        }
+                    }
+                }
                 if let Some(tx) = waiter {
-                    let _ = tx.send(false);
+                    let _ = tx.send(replay_degraded);
                 }
                 None
             }
@@ -4595,6 +5062,13 @@ impl SentinelTracker {
                     .copied()
                     .unwrap_or(0)
                     .saturating_add(1);
+                if obs.input_tokens.unwrap_or(0) >= SOFT_DEGRADE_LONG_CONTEXT_INPUT_TOKENS {
+                    let hits = self
+                        .low_reasoning_long_context_hits
+                        .entry(obs.account_key.clone())
+                        .or_insert(0);
+                    *hits = hits.saturating_add(1);
+                }
                 if next_streak < SENTINEL_CONSECUTIVE_THRESHOLD {
                     self.streaks.insert(obs.account_key.clone(), next_streak);
                     if let Some(tx) = waiter {
@@ -4602,21 +5076,69 @@ impl SentinelTracker {
                     }
                     return None;
                 }
+                let long_context_hits = self
+                    .low_reasoning_long_context_hits
+                    .remove(&obs.account_key)
+                    .unwrap_or(0);
                 // 若 30 分钟内刚因重推理思考异常触发过 low 档探针且 low 档显示正常，
-                // 而重推理流量依然再次连续 3 次思考异常，则疑似“按推理档位分流降智”：
-                // 直接短隔离 5 分钟保护重推理流量，避免被 low 档探针反复洗白并空耗探针额度。
+                // 而重推理流量依然再次连续 3 次思考异常，则疑似“按推理档位/长文本分流降智”：
+                // 采用指数退避软隔离（15m -> 30m -> 60m）保护重推理流量并推送预警，不再空耗 low 档探针。
                 if self
                     .last_low_reasoning_clean_at
                     .get(&obs.account_key)
                     .is_some_and(|&ts| now.saturating_sub(ts) < SENTINEL_EFFORT_MISMATCH_WINDOW_SECS)
                 {
                     self.streaks.insert(obs.account_key.clone(), 0);
-                    self.quarantine_on_mismatch(&obs.account_key, now);
+                    let strikes = {
+                        let entry = self
+                            .effort_mismatch_strikes
+                            .entry(obs.account_key.clone())
+                            .or_insert(0);
+                        *entry = entry.saturating_add(1);
+                        *entry
+                    };
+                    let idx = (strikes.saturating_sub(1) as usize)
+                        .min(EFFORT_MISMATCH_QUARANTINE_BACKOFF_SECS.len() - 1);
+                    let duration = EFFORT_MISMATCH_QUARANTINE_BACKOFF_SECS[idx];
+                    let until = self.quarantine_for(&obs.account_key, duration, now);
+                    let norm_model = proxy_service::normalize_model_for_fingerprint(&obs.model);
+                    let norm_model = if norm_model.is_empty() {
+                        obs.model.trim().to_ascii_lowercase()
+                    } else {
+                        norm_model
+                    };
+                    let effort_bucket =
+                        normalize_sentinel_effort_bucket(obs.reasoning_effort.as_deref());
+                    let baseline_median_tokens = effort_bucket.as_deref().and_then(|effort| {
+                        self.reference_reasoning_baseline(&obs.account_key, &norm_model, effort)
+                            .map(|v| v.round() as i64)
+                    });
+                    let long_context = long_context_hits >= 2;
+                    let kind = if long_context {
+                        "long_context_soft_degraded"
+                    } else {
+                        "effort_mismatch"
+                    };
+                    self.set_active_alert(AccountSentinelAlert {
+                        account_key: obs.account_key.clone(),
+                        kind: kind.to_string(),
+                        model: norm_model,
+                        effort: effort_bucket.or_else(|| obs.reasoning_effort.clone()),
+                        baseline_median_tokens,
+                        observed_tokens: obs.reasoning_tokens,
+                        long_context,
+                        strikes,
+                        triggered_at: now,
+                        quarantined_until: until,
+                    });
                     log::warn!(
-                        "FINGERPRINT_SENTINEL action=effort_mismatch_quarantine account={} model={} effort={:?}",
+                        "FINGERPRINT_SENTINEL action=effort_mismatch_quarantine kind={} account={} model={} effort={:?} strikes={} quarantine_secs={}",
+                        kind,
                         obs.account_key,
                         obs.model,
-                        obs.reasoning_effort
+                        obs.reasoning_effort,
+                        strikes,
+                        duration
                     );
                     if let Some(tx) = waiter {
                         let _ = tx.send(true);
@@ -4659,17 +5181,21 @@ impl SentinelTracker {
         was_low_reasoning_clean: bool,
     ) -> Vec<oneshot::Sender<bool>> {
         self.streaks.insert(account_key.to_string(), 0);
+        self.low_reasoning_long_context_hits.remove(account_key);
         self.healthy_calls.insert(account_key.to_string(), 0);
         self.in_flight_suspect.remove(account_key);
         self.in_flight_audit.remove(account_key);
         if clear_quarantine {
             self.quarantined_until.remove(account_key);
+            self.soft_degrade_streaks.remove(account_key);
+            self.clear_active_alert(account_key);
         }
         if was_low_reasoning_clean && !confirmed_degraded {
             self.last_low_reasoning_clean_at
                 .insert(account_key.to_string(), checked_at);
         } else if confirmed_degraded {
             self.last_low_reasoning_clean_at.remove(account_key);
+            self.clear_active_alert(account_key);
         }
         self.last_probed_at
             .entry(account_key.to_string())
@@ -4686,10 +5212,16 @@ pub(crate) fn spawn_proxy_sentinel(
     tauri::async_runtime::spawn(async move {
         while let Some(dispatch) = rx.recv().await {
             let obs = dispatch.observation;
-            let trigger = {
+            let (trigger, alerts_changed) = {
                 let mut tracker = lock_sentinel_tracker();
-                tracker.record_dispatch(&obs, dispatch.verification_tx, now_unix_seconds())
+                let before_ver = tracker.alerts_version;
+                let trigger =
+                    tracker.record_dispatch(&obs, dispatch.verification_tx, now_unix_seconds());
+                (trigger, tracker.alerts_version != before_ver)
             };
+            if alerts_changed {
+                emit_sentinel_alerts(&app);
+            }
             if let Some(trigger) = trigger {
                 log::warn!(
                     "FINGERPRINT_SENTINEL action=trigger reason={:?} account={} model={} response_model={:?} effort={:?} reasoning_tokens={:?}",
@@ -4749,6 +5281,7 @@ async fn run_sentinel_probe_for_account(app: AppHandle, trigger: SentinelTrigger
         clear_quarantine,
         was_low_reasoning_clean,
     );
+    emit_sentinel_alerts(&app);
     if let Err(err) = outcome {
         log::warn!(
             "FINGERPRINT_SENTINEL action=probe_failed account={} err={}",
@@ -4793,11 +5326,39 @@ async fn run_sentinel_probe_inner(
             normalize_fingerprint_fallback_models(store.settings.fingerprint_fallback_models);
         sync_runtime_fallback_models(&fallback_models);
         sync_runtime_conservative_pacing(store.settings.fingerprint_conservative_pacing);
+        sync_runtime_five_hour_min_remaining_percent(
+            store.settings.api_proxy_five_hour_min_remaining_percent,
+        );
+        let min_remaining = store.settings.api_proxy_five_hour_min_remaining_percent;
         let account = store.accounts.into_iter().find(|acc| {
             acc.account_key() == account_key
                 && matches!(acc.source_kind, AccountSourceKind::Chatgpt)
                 && acc.api_proxy_enabled
         });
+        // 定期健康抽检遵守 5h 最低剩余额度红线，绝不消耗账号受保护的最后额度。
+        let account = match account {
+            Some(acc)
+                if matches!(trigger.reason, SentinelTriggerReason::PeriodicAudit)
+                    && quota_deferral_until_with_min_remaining(
+                        acc.usage.as_ref(),
+                        now,
+                        min_remaining,
+                    )
+                    .is_some() =>
+            {
+                log::info!(
+                    "FINGERPRINT_SENTINEL action=skip_audit_low_quota account={} min_remaining={}%",
+                    account_key,
+                    min_remaining
+                );
+                return Ok(SentinelProbeOutcome {
+                    confirmed_degraded: false,
+                    clear_quarantine: false,
+                    was_low_reasoning_clean: false,
+                });
+            }
+            other => other,
+        };
         (account, configured_models, fallback_models)
     };
     let Some(account) = target else {
@@ -4813,6 +5374,7 @@ async fn run_sentinel_probe_inner(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(PROBE_ATTEMPT_TIMEOUT_SECS))
+        .pool_max_idle_per_host(2)
         .build()
         .map_err(|e| format!("创建哨兵探测 HTTP 客户端失败: {e}"))?;
 
@@ -4904,7 +5466,9 @@ async fn run_due_recovery_probes_internal(
         let _guard = state.store_lock.lock().await;
         let mut store = load_store(app)?;
         let conservative_pacing = store.settings.fingerprint_conservative_pacing;
+        let min_remaining_percent = store.settings.api_proxy_five_hour_min_remaining_percent;
         sync_runtime_conservative_pacing(conservative_pacing);
+        sync_runtime_five_hour_min_remaining_percent(min_remaining_percent);
         if !store.settings.fingerprint_auto_recovery_enabled {
             return Ok(());
         }
@@ -4961,7 +5525,13 @@ async fn run_due_recovery_probes_internal(
                 continue;
             };
 
-            match recovery_probe_due_with_pacing(&rep, &summary, now, conservative_pacing) {
+            match recovery_probe_due_with_pacing_and_floor(
+                &rep,
+                &summary,
+                now,
+                conservative_pacing,
+                min_remaining_percent,
+            ) {
                 RecoveryEligibility::Due => {
                     let sort_ts = summary.next_recovery_at.unwrap_or(summary.checked_at);
                     due_candidates.push((sort_ts, rep));
@@ -5018,6 +5588,7 @@ async fn run_due_recovery_probes_internal(
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(PROBE_ATTEMPT_TIMEOUT_SECS))
+        .pool_max_idle_per_host(2)
         .build()
     {
         Ok(client) => client,
@@ -6608,6 +7179,182 @@ mod tests {
         assert_eq!(
             classify_sentinel_observation_with_fallbacks(&persistent_mismatch, &[]),
             SentinelVerdict::ImmediateModelMismatch
+        );
+    }
+
+    #[test]
+    fn soft_degradation_baseline_quarantines_without_probes_and_clears_on_recovery() {
+        let mut tracker = SentinelTracker::default();
+        let peer_key = "peer@example.com|peer";
+        let target_key = "target@example.com|target";
+        let now = 50_000;
+
+        // 1) Seed healthy pool peer baseline (~600 reasoning tokens on gpt-6.3-astra xhigh).
+        for step in 0..6 {
+            let obs = ProxySentinelObservation {
+                account_key: peer_key.to_string(),
+                model: "gpt-6.3-astra".to_string(),
+                response_model: Some("gpt-6.3-astra".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                input_tokens: Some(4_000),
+                cached_input_tokens: Some(500),
+                output_tokens: Some(450),
+                reasoning_tokens: Some(560 + step * 20),
+            };
+            assert!(tracker
+                .record_dispatch_with_fallbacks(&obs, &[], None, now + step)
+                .is_none());
+        }
+
+        // 2) Short cached tool-call turns on target account MUST NOT trigger false positives.
+        for step in 0..6 {
+            let cached_tool = ProxySentinelObservation {
+                account_key: target_key.to_string(),
+                model: "gpt-6.3-astra".to_string(),
+                response_model: Some("gpt-6.3-astra".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                input_tokens: Some(2_000),
+                cached_input_tokens: Some(1_900),
+                output_tokens: Some(180),
+                reasoning_tokens: Some(32),
+            };
+            assert!(tracker
+                .record_dispatch_with_fallbacks(&cached_tool, &[], None, now + 100 + step)
+                .is_none());
+        }
+        assert!(!tracker.is_temporarily_deprioritized(target_key, now + 110));
+
+        // 3) Four consecutive substantive long-context turns with collapsed thinking (36..44 tok vs ~610 baseline,
+        //    output 500 tok => ratio < 0.20) MUST soft-quarantine for 30m with ZERO active probes!
+        for step in 0..3 {
+            let drop_obs = ProxySentinelObservation {
+                account_key: target_key.to_string(),
+                model: "gpt-6.3-astra".to_string(),
+                response_model: Some("gpt-6.3-astra".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                input_tokens: Some(42_000),
+                cached_input_tokens: Some(10_000),
+                output_tokens: Some(500),
+                reasoning_tokens: Some(36 + step * 2),
+            };
+            assert!(tracker
+                .record_dispatch_with_fallbacks(&drop_obs, &[], None, now + 200 + step)
+                .is_none());
+        }
+        assert!(!tracker.is_temporarily_deprioritized(target_key, now + 205));
+
+        let (tx, mut rx) = oneshot::channel();
+        let fourth_drop = ProxySentinelObservation {
+            account_key: target_key.to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.3-astra".to_string()),
+            reasoning_effort: Some("xhigh".to_string()),
+            input_tokens: Some(48_000),
+            cached_input_tokens: Some(10_000),
+            output_tokens: Some(520),
+            reasoning_tokens: Some(42),
+        };
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&fourth_drop, &[], Some(tx), now + 210)
+            .is_none());
+        assert_eq!(rx.try_recv().unwrap(), true);
+        assert!(tracker.is_temporarily_deprioritized(target_key, now + 210 + 1700));
+        assert!(!tracker.is_temporarily_deprioritized(target_key, now + 210 + 1801));
+
+        let alerts = tracker.active_alerts_snapshot(now + 215);
+        let alert = alerts.get(target_key).expect("soft degrade alert recorded");
+        assert_eq!(alert.kind, "long_context_soft_degraded");
+        assert!(alert.long_context);
+        assert_eq!(alert.strikes, 1);
+        assert_eq!(alert.baseline_median_tokens, Some(610));
+        assert_eq!(alert.observed_tokens, Some(39));
+
+        // 4) A healthy substantive turn immediately clears the soft-degradation alert & quarantine.
+        let healthy = ProxySentinelObservation {
+            account_key: target_key.to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.3-astra".to_string()),
+            reasoning_effort: Some("xhigh".to_string()),
+            input_tokens: Some(5_000),
+            cached_input_tokens: Some(1_000),
+            output_tokens: Some(400),
+            reasoning_tokens: Some(520),
+        };
+        assert!(tracker
+            .record_dispatch_with_fallbacks(&healthy, &[], None, now + 250)
+            .is_none());
+        assert!(!tracker.is_temporarily_deprioritized(target_key, now + 251));
+        assert!(tracker.active_alerts_snapshot(now + 251).is_empty());
+    }
+
+    #[test]
+    fn effort_mismatch_escalates_backoff_and_background_probes_respect_five_hour_floor() {
+        let mut tracker = SentinelTracker::default();
+        let key = "effort-escalate@example.com|acc";
+        let low_obs = ProxySentinelObservation {
+            account_key: key.to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            response_model: Some("gpt-6.3-astra".to_string()),
+            reasoning_effort: Some("xhigh".to_string()),
+            input_tokens: Some(3_000),
+            cached_input_tokens: Some(0),
+            output_tokens: Some(240),
+            reasoning_tokens: Some(4),
+        };
+        // Pretend low-tier probe just came back clean at t=1000.
+        tracker.mark_probe_completed(key, 1_000, false, true, true);
+
+        // Strike 1 after cooldown (t = 1_000 + 15m + 10s): 15m quarantine.
+        let t1 = 1_000 + SENTINEL_COOLDOWN_SECS + 10;
+        for i in 0..3 {
+            assert!(tracker
+                .record_dispatch_with_fallbacks(&low_obs, &[], None, t1 + i)
+                .is_none());
+        }
+        let alert1 = tracker
+            .active_alerts_snapshot(t1 + 5)
+            .remove(key)
+            .expect("strike 1 alert");
+        assert_eq!(alert1.kind, "effort_mismatch");
+        assert_eq!(alert1.strikes, 1);
+        assert_eq!(alert1.quarantined_until, t1 + 2 + 15 * 60);
+
+        // Strike 2 still within 30m effort-mismatch window: escalates to 30m quarantine!
+        let t2 = t1 + 60;
+        for i in 0..3 {
+            assert!(tracker
+                .record_dispatch_with_fallbacks(&low_obs, &[], None, t2 + i)
+                .is_none());
+        }
+        let alert2 = tracker
+            .active_alerts_snapshot(t2 + 5)
+            .remove(key)
+            .expect("strike 2 alert");
+        assert_eq!(alert2.strikes, 2);
+        assert_eq!(alert2.quarantined_until, t2 + 2 + 30 * 60);
+
+        // Background quota floor guard: 85% used is allowed with 0% floor (<90%),
+        // deferred with 20% min remaining floor (cap 80%), and NOT deferred once reset_at <= now.
+        let usage = UsageSnapshot {
+            fetched_at: 2_000,
+            plan_type: Some("plus".to_string()),
+            five_hour: Some(UsageWindow {
+                used_percent: 85.0,
+                window_seconds: 18_000,
+                reset_at: Some(5_000),
+            }),
+            one_week: None,
+            credits: None,
+            reset_credits: None,
+        };
+        assert_eq!(quota_deferral_until_with_min_remaining(Some(&usage), 2_100, 0.0), None);
+        assert_eq!(
+            quota_deferral_until_with_min_remaining(Some(&usage), 2_100, 20.0),
+            Some(5_000 + RECOVERY_WINDOW_RESET_LEAD_SECS)
+        );
+        assert_eq!(
+            quota_deferral_until_with_min_remaining(Some(&usage), 5_100, 20.0),
+            None
         );
     }
 }

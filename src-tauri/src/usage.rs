@@ -70,14 +70,14 @@ pub(crate) async fn fetch_usage_snapshot(
 }
 
 pub(crate) fn create_usage_http_client() -> Result<reqwest::Client, String> {
-    // Build once per refresh batch, so all accounts share connections while a new
-    // batch still picks up changes to the Windows/Verge system proxy settings.
+    // 禁用跨账号连接池复用并采用真实 Codex CLI UA，防止多个 ChatGPT 账号
+    // 在批量刷新额度时共享同一条 TCP/TLS/HTTP2 连接或暴露第三方管理工具 UA。
+    let (_, user_agent) = crate::proxy_service::codex_client_identity_pair();
     reqwest::Client::builder()
-        .user_agent("codex-tools/0.1")
+        .user_agent(user_agent)
         .connect_timeout(Duration::from_secs(6))
         .timeout(USAGE_REQUEST_TIMEOUT)
-        .pool_idle_timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }

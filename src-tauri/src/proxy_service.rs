@@ -6877,9 +6877,11 @@ async fn forward_codex_request_with_candidate(
         | CodexUpstreamEndpoint::ImageEdit => "application/json",
     };
 
+    let http_account_key = matches!(&candidate.source_kind, AccountSourceKind::Chatgpt)
+        .then_some(candidate.account_key.as_str());
     let mut request = context
         .client
-        .client()
+        .client_for_account(http_account_key)
         .post(&upstream_url)
         .header(
             "Authorization",
@@ -6921,7 +6923,7 @@ async fn forward_codex_request_with_candidate(
         .map_err(|error| error.without_url().to_string())?;
     context
         .client
-        .send(request)
+        .send_for_account(http_account_key, request)
         .await
         .map(CodexUpstreamResponse::Http)
         .map_err(|error| format!("请求上游失败: {error}"))
@@ -7053,6 +7055,9 @@ async fn load_proxy_candidate_selection(
         crate::fingerprint::sync_runtime_conservative_pacing(
             settings.fingerprint_conservative_pacing,
         );
+        crate::fingerprint::sync_runtime_five_hour_min_remaining_percent(
+            settings.api_proxy_five_hour_min_remaining_percent,
+        );
     }
 
     let mut deduped: HashMap<String, ProxyCandidate> = HashMap::new();
@@ -7112,10 +7117,13 @@ fn strip_dated_snapshot_suffix(model: &str) -> &str {
     model
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) fn codex_client_identity_pair() -> (String, String) {
     let identity = client_identity::snapshot();
     (identity.version.clone(), identity.user_agent.clone())
+}
+
+pub(crate) fn account_scoped_installation_id(account_key: &str) -> String {
+    derive_account_scoped_uuid(account_key, "x-codex-installation-id", "codex-cli")
 }
 
 #[cfg(feature = "desktop")]

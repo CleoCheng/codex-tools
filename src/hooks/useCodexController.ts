@@ -18,6 +18,7 @@ import { DEFAULT_LOCALE } from "../i18n/catalog";
 import type { MessageCatalog } from "../i18n/catalog";
 import type {
   AccountFingerprintProgressEvent,
+  AccountSentinelAlert,
   AccountSummary,
   AccountWarmupResult,
   ApiProxyKey,
@@ -83,6 +84,7 @@ const PERIODIC_USAGE_REFRESHED_EVENT = "periodic-usage-refreshed";
 const AUTO_SWITCH_STATUS_EVENT = "auto-switch-status";
 const ACCOUNT_FINGERPRINT_PROGRESS_EVENT = "account-fingerprint-progress";
 const FINGERPRINT_BANK_UPDATED_EVENT = "fingerprint-bank-updated";
+const ACCOUNT_SENTINEL_ALERT_UPDATED_EVENT = "account-sentinel-alert-updated";
 const DEFAULT_API_PROXY_USAGE_RANGE: ApiProxyUsageRange = "24h";
 const DEFAULT_API_PROXY_USAGE_METRIC: ApiProxyUsageMetric = "calls";
 const API_PROXY_USAGE_RANGE_SECONDS: Record<ApiProxyUsageRange, number> = {
@@ -377,6 +379,9 @@ export function useCodexController(
     ]);
   const [fingerprintBankStatus, setFingerprintBankStatus] =
     useState<FingerprintBankStatus | null>(null);
+  const [accountSentinelAlerts, setAccountSentinelAlerts] = useState<
+    Record<string, AccountSentinelAlert>
+  >({});
   const [refreshingFingerprintBank, setRefreshingFingerprintBank] =
     useState(false);
   const [renamingAccountId, setRenamingAccountId] = useState<string | null>(
@@ -661,6 +666,31 @@ export function useCodexController(
       // Keep null in preview or older backends.
     }
   }, []);
+
+  const loadAccountSentinelAlerts = useCallback(async () => {
+    try {
+      const data = await projectCommands.current.invoke<
+        Record<string, AccountSentinelAlert>
+      >("get_account_sentinel_alerts");
+      setAccountSentinelAlerts(data ?? {});
+    } catch {
+      // Keep empty map in preview or older backends.
+    }
+  }, []);
+
+  const onClearAccountSentinelAlert = useCallback(
+    async (accountKey: string) => {
+      try {
+        const data = await projectCommands.current.invoke<
+          Record<string, AccountSentinelAlert>
+        >("clear_account_sentinel_alert", { accountKey });
+        setAccountSentinelAlerts(data ?? {});
+      } catch {
+        // Ignore in preview mode.
+      }
+    },
+    [],
+  );
 
   const onRefreshFingerprintBank = useCallback(async () => {
     if (refreshingFingerprintBank) {
@@ -1630,7 +1660,13 @@ export function useCodexController(
       return;
     }
     void loadFingerprintProbeModelOptions();
-  }, [activeTab, loadFingerprintProbeModelOptions, mainWindowVisible]);
+    void loadAccountSentinelAlerts();
+  }, [
+    activeTab,
+    loadAccountSentinelAlerts,
+    loadFingerprintProbeModelOptions,
+    mainWindowVisible,
+  ]);
 
   useEffect(() => {
     if (!mainWindowVisible || activeTab !== "analytics") {
@@ -1978,6 +2014,36 @@ export function useCodexController(
       }
     };
   }, [loadFingerprintProbeModelOptions]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+
+    void listen<Record<string, AccountSentinelAlert>>(
+      ACCOUNT_SENTINEL_ALERT_UPDATED_EVENT,
+      (event) => {
+        if (disposed) {
+          return;
+        }
+        setAccountSentinelAlerts(event.payload ?? {});
+      },
+    )
+      .then((fn) => {
+        if (disposed) {
+          void fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        void unlisten();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -3917,6 +3983,8 @@ export function useCodexController(
     probingAllFingerprints,
     fingerprintProbeModelOptions,
     fingerprintBankStatus,
+    accountSentinelAlerts,
+    onClearAccountSentinelAlert,
     refreshingFingerprintBank,
     onRefreshFingerprintBank,
     onProbeAccountFingerprints,

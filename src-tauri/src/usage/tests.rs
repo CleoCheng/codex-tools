@@ -327,3 +327,51 @@ fn reset_credits_payload_accepts_camel_case_available_count() {
     assert_eq!(snapshot.credits[0].granted_at, Some(1_797_392_400));
     assert_eq!(snapshot.credits[0].expires_at, None);
 }
+
+#[tokio::test]
+async fn usage_requests_use_codex_cli_identity_headers_instead_of_codex_tools() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/usage", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("request should arrive")
+            .unwrap();
+        let mut raw = Vec::new();
+        while !raw.windows(4).any(|b| b == b"\r\n\r\n") {
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let body = r#"{"plan_type":"plus"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        String::from_utf8(raw).unwrap()
+    });
+
+    let payload: serde_json::Value = fetch_json_from_urls(
+        &test_client(),
+        "test-token",
+        "acct-id-1",
+        vec![url],
+    )
+    .await
+    .unwrap();
+    assert_eq!(payload["plan_type"], "plus");
+
+    let headers_lower = server.await.unwrap().to_ascii_lowercase();
+    assert!(
+        headers_lower.contains("user-agent: codex_cli_rs/"),
+        "expected Codex CLI User-Agent, got:\n{headers_lower}"
+    );
+    assert!(
+        !headers_lower.contains("codex-tools"),
+        "usage requests must not leak codex-tools User-Agent:\n{headers_lower}"
+    );
+    assert!(headers_lower.contains("originator: codex_cli_rs"));
+    assert!(headers_lower.contains("version: "));
+}

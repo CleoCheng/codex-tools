@@ -24,6 +24,7 @@ pub(crate) async fn send_minimal_account_warmup_request(auth_json: &Value) -> Re
         serde_json::to_vec(&payload).map_err(|error| format!("序列化账号预热请求失败: {error}"))?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(ACCOUNT_WARMUP_TIMEOUT_SECS))
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|error| format!("创建账号预热客户端失败: {error}"))?;
     let url = format!(
@@ -31,6 +32,7 @@ pub(crate) async fn send_minimal_account_warmup_request(auth_json: &Value) -> Re
         resolve_codex_upstream_base_url().trim_end_matches('/')
     );
     let identity = client_identity::snapshot();
+    let installation_id = account_scoped_installation_id(&auth.account_id);
     let response = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", auth.access_token))
@@ -41,6 +43,8 @@ pub(crate) async fn send_minimal_account_warmup_request(auth_json: &Value) -> Re
         .header("Originator", "codex_cli_rs")
         .header("Version", identity.version.as_str())
         .header("session-id", uuid::Uuid::new_v4().to_string())
+        .header("x-client-request-id", uuid::Uuid::new_v4().to_string())
+        .header("x-codex-installation-id", installation_id)
         .header(RESPONSES_LITE_HEADER, "true")
         .body(body)
         .send()

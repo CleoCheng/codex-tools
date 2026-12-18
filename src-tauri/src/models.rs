@@ -1208,6 +1208,21 @@ pub(crate) struct AccountFingerprintProgressEvent {
     pub(crate) trigger: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountSentinelAlert {
+    pub(crate) account_key: String,
+    pub(crate) kind: String,
+    pub(crate) model: String,
+    pub(crate) effort: Option<String>,
+    pub(crate) baseline_median_tokens: Option<i64>,
+    pub(crate) observed_tokens: Option<i64>,
+    pub(crate) long_context: bool,
+    pub(crate) strikes: u32,
+    pub(crate) triggered_at: i64,
+    pub(crate) quarantined_until: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountWarmupAttempt {

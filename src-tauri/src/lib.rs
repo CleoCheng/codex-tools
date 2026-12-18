@@ -814,6 +814,23 @@ async fn refresh_fingerprint_bank(app: AppHandle) -> Result<models::FingerprintB
 }
 
 #[tauri::command]
+async fn get_account_sentinel_alerts(
+) -> Result<std::collections::HashMap<String, models::AccountSentinelAlert>, String> {
+    Ok(fingerprint::list_active_sentinel_alerts_internal())
+}
+
+#[tauri::command]
+async fn clear_account_sentinel_alert(
+    app: AppHandle,
+    account_key: String,
+) -> Result<std::collections::HashMap<String, models::AccountSentinelAlert>, String> {
+    Ok(fingerprint::clear_account_sentinel_alert_internal(
+        &app,
+        &account_key,
+    ))
+}
+
+#[tauri::command]
 async fn refresh_all_usage(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3484,6 +3501,8 @@ pub fn run() {
             list_fingerprint_probe_model_options,
             get_fingerprint_bank_status,
             refresh_fingerprint_bank,
+            get_account_sentinel_alerts,
+            clear_account_sentinel_alert,
             refresh_all_usage,
             get_auto_switch_status,
             warmup_account,

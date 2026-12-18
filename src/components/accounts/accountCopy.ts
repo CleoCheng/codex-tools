@@ -4,6 +4,7 @@ import {
 } from "../../utils/dateFormatting.ts";
 import type {
   AccountFingerprintSummary,
+  AccountSentinelAlert,
   FingerprintProbeModelOption,
   ModelFingerprintProbe,
 } from "../../types/app";
@@ -125,6 +126,12 @@ export function getUiCopy(locale: string): UiCopy {
       fingerprintNextRecovery: "下次恢复探针",
       fingerprintAutoDisabledHint:
         "检测到降智后已自动关闭启用状态，自动切换与反代均会跳过该账号。",
+      fingerprintSoftDegraded: "思考骤降",
+      fingerprintLongContextSoftDegraded: "长文本降权",
+      fingerprintEffortMismatch: "重推理降权",
+      fingerprintModelMismatch: "模型失配",
+      fingerprintAlertUntilPrefix: "降权至",
+      fingerprintClearAlertAction: "解除临时降权",
       enableToggleLabel: "启用",
     };
   }
@@ -208,6 +215,12 @@ export function getUiCopy(locale: string): UiCopy {
     fingerprintNextRecovery: "Next recovery probe",
     fingerprintAutoDisabledHint:
       "Degraded accounts are automatically disabled and skipped by auto-switch and the API proxy.",
+    fingerprintSoftDegraded: "Low reasoning",
+    fingerprintLongContextSoftDegraded: "Long-ctx dip",
+    fingerprintEffortMismatch: "Heavy-tier dip",
+    fingerprintModelMismatch: "Model mismatch",
+    fingerprintAlertUntilPrefix: "Paused until",
+    fingerprintClearAlertAction: "Clear deprioritization",
     enableToggleLabel: "ON",
   };
 }
@@ -356,8 +369,99 @@ function resolveProbeLine(
   };
 }
 
+export function isActiveSentinelAlert(
+  alert: AccountSentinelAlert | null | undefined,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): alert is AccountSentinelAlert {
+  return Boolean(alert && alert.quarantinedUntil > nowSeconds);
+}
+
+function sentinelAlertBadgeLabel(
+  alert: AccountSentinelAlert,
+  text: UiCopy,
+): string {
+  switch (alert.kind) {
+    case "long_context_soft_degraded":
+      return text.fingerprintLongContextSoftDegraded;
+    case "effort_mismatch":
+      return text.fingerprintEffortMismatch;
+    case "model_mismatch":
+      return text.fingerprintModelMismatch;
+    default:
+      return text.fingerprintSoftDegraded;
+  }
+}
+
+export function formatSentinelAlertDetail(
+  alert: AccountSentinelAlert,
+  text: UiCopy,
+): string {
+  const isZh = text.fingerprintNormal === "未降智";
+  const locale = isZh ? "zh-CN" : "en-US";
+  const untilText = formatFullDate(
+    alert.quarantinedUntil,
+    locale,
+    text.emptyValue,
+  );
+  const modelTag = shortModelTag(alert.model) || alert.model;
+  const effortSuffix = alert.effort ? ` (${alert.effort})` : "";
+  const metrics =
+    alert.baselineMedianTokens != null && alert.observedTokens != null
+      ? isZh
+        ? `思考中位数 ${alert.baselineMedianTokens} -> ${alert.observedTokens} tok`
+        : `reasoning median ${alert.baselineMedianTokens} -> ${alert.observedTokens} tok`
+      : alert.observedTokens != null
+        ? isZh
+          ? `观测思考 ${alert.observedTokens} tok`
+          : `observed ${alert.observedTokens} tok`
+        : null;
+  const label = sentinelAlertBadgeLabel(alert, text);
+  if (isZh) {
+    const body = [
+      `运行期被动哨兵（零探针）：${label} · ${modelTag}${effortSuffix}`,
+      metrics,
+      `已临时降权至 ${untilText}`,
+    ]
+      .filter(Boolean)
+      .join("，");
+    return body;
+  }
+  return [
+    `Passive sentinel (zero probes): ${label} · ${modelTag}${effortSuffix}`,
+    metrics,
+    `deprioritized until ${untilText}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
 /** Builds the single-line or stacked two-line badge representation with test time. */
 export function resolveFingerprintBadgeView(
+  fingerprint: AccountFingerprintSummary | null | undefined,
+  text: UiCopy,
+  sentinelAlert?: AccountSentinelAlert | null,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): FingerprintBadgeView {
+  const activeAlert = isActiveSentinelAlert(sentinelAlert, nowSeconds)
+    ? sentinelAlert
+    : null;
+  const baseView = resolveStoredFingerprintBadgeView(fingerprint, text);
+  if (activeAlert && baseView.buttonTone !== "isDegraded") {
+    const untilText = formatShortDateTime(activeAlert.quarantinedUntil);
+    return {
+      kind: "single",
+      tone: "isUncertain",
+      text: sentinelAlertBadgeLabel(activeAlert, text),
+      checkedAtText: untilText
+        ? `${text.fingerprintAlertUntilPrefix} ${untilText}`
+        : baseView.checkedAtText,
+      buttonTone: "isUncertain",
+    };
+  }
+  return baseView;
+}
+
+function resolveStoredFingerprintBadgeView(
   fingerprint: AccountFingerprintSummary | null | undefined,
   text: UiCopy,
 ): FingerprintBadgeView {
@@ -494,6 +598,19 @@ function formatConfidence(confidence: number | null | undefined): string | null 
 
 /** Formats tooltip text for a single model probe or an account's dual-model summary. */
 export function formatFingerprintTooltip(
+  fingerprint: AccountFingerprintSummary | null | undefined,
+  text: UiCopy,
+  sentinelAlert?: AccountSentinelAlert | null,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): string {
+  const alertLine = isActiveSentinelAlert(sentinelAlert, nowSeconds)
+    ? formatSentinelAlertDetail(sentinelAlert, text)
+    : null;
+  const baseTooltip = formatStoredFingerprintTooltip(fingerprint, text);
+  return alertLine ? `${alertLine}\n${baseTooltip}` : baseTooltip;
+}
+
+function formatStoredFingerprintTooltip(
   fingerprint: AccountFingerprintSummary | null | undefined,
   text: UiCopy,
 ): string {

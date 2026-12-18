@@ -84,10 +84,14 @@ async fn fetch_json_once<T: DeserializeOwned>(
             || error.is_body()
             || error.is_decode(),
     };
+    let (client_version, client_user_agent) = crate::proxy_service::codex_client_identity_pair();
     let response = client
         .get(url)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("ChatGPT-Account-Id", account_id)
+        .header("User-Agent", client_user_agent)
+        .header("Originator", "codex_cli_rs")
+        .header("Version", client_version)
         .header("Accept", "application/json")
         .send()
         .await

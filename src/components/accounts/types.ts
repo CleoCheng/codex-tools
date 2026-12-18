@@ -1,5 +1,6 @@
 import type {
   AccountFingerprintSummary,
+  AccountSentinelAlert,
   AccountSummary,
   FingerprintProbeModelOption,
 } from "../../types/app";
@@ -110,11 +111,19 @@ export type UiCopy = {
   fingerprintNotInBank: string;
   fingerprintNextRecovery: string;
   fingerprintAutoDisabledHint: string;
+  fingerprintSoftDegraded: string;
+  fingerprintLongContextSoftDegraded: string;
+  fingerprintEffortMismatch: string;
+  fingerprintModelMismatch: string;
+  fingerprintAlertUntilPrefix: string;
+  fingerprintClearAlertAction: string;
   enableToggleLabel: string;
 };
 
 export type AccountsGridProps = {
   accountFingerprints?: Record<string, AccountFingerprintSummary>;
+  accountSentinelAlerts?: Record<string, AccountSentinelAlert>;
+  onClearAccountSentinelAlert?: (accountKey: string) => Promise<void>;
   fingerprintProbeModels?: string[];
   fingerprintFallbackModels?: string[];
   fingerprintProbeModelOptions?: FingerprintProbeModelOption[];

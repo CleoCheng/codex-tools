@@ -1002,6 +1002,10 @@ button.accountFingerprintBadge.isUncertain:hover:not(:disabled) {
   color: color-mix(in srgb, var(--danger) 82%, var(--ink) 18%);
 }
 
+.fingerprintDetailNote.isUncertain {
+  color: #d97706;
+}
+
 .fingerprintDetailActions {
   display: flex;
   flex-wrap: wrap;
